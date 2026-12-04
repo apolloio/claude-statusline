@@ -90,7 +90,6 @@ USAGE_FIELDS_FILE="$_CLAUDE_DIR/statusline-usage-fields.cache"
 USAGE_RENDER_FILE="$_CLAUDE_DIR/statusline-usage-render.cache"
 USAGE_FETCH_LOCK="$_CLAUDE_DIR/statusline-usage-fetch.lock"
 RUNWAY_CACHE_FILE="$_CLAUDE_DIR/statusline-runway-allowances.cache"
-SPEND_METRICS_FILE="$_CLAUDE_DIR/statusline-spend-metrics.cache"
 AUTH_ERROR_FILE="$_CLAUDE_DIR/statusline-usage-fetch.error"
 CACHE_TTL=300
 LOCK_INFLIGHT_GRACE=60    # lock_age < this → fetch in flight → suppress ⚠️
@@ -176,14 +175,6 @@ _file_identity() {
     stat -f '%i|%Fm|%z|%m' "$1" 2>/dev/null || printf '0|0|0|0\n'
   else
     stat -c '%i|%y|%s|%Y' "$1" 2>/dev/null || printf '0|0|0|0\n'
-  fi
-}
-
-_pair_identity() {
-  if [[ "$OSTYPE" == darwin* || "$OSTYPE" == *bsd* ]]; then
-    stat -f '%i|%Fm|%z' "$1" "$2" 2>/dev/null
-  else
-    stat -c '%i|%y|%s' "$1" "$2" 2>/dev/null
   fi
 }
 
@@ -1623,25 +1614,7 @@ fi
 # §10 item 9: rolling 💸 windows — built into _spend_seg for adaptive truncation
 _spend_seg=""
 if [ "$loadavg_mode" != "off" ] && [ -f "$LOG_FILE" ]; then
-  _spend_bfile="$BASELINE_FILE"; [ -f "$_spend_bfile" ] || _spend_bfile=/dev/null
-  { IFS= read -r _spend_log_id; IFS= read -r _spend_base_id; } < <(_pair_identity "$LOG_FILE" "$_spend_bfile")
-  # Include a 60s time bucket so the cache self-invalidates on the clock even
-  # when the log/baseline files don't change (write-coalescing can otherwise
-  # leave them untouched for up to the 300s heartbeat, letting rolling-window
-  # totals lag wall-clock time by that much).
-  _spend_key="${_spend_log_id}|${_spend_base_id}|${session_id}|${cost_6f}|${_DAY_START}|$((NOW / 60))"
-  _spend_hit=0
-  if [ -f "$SPEND_METRICS_FILE" ]; then
-    { IFS= read -r _spend_version; IFS= read -r _spend_cached_key; read -r s15 s1h s1d nd15 nd1h nd1d; IFS= read -r _spend_complete; } < "$SPEND_METRICS_FILE"
-    if [ "$_spend_version" = 2 ] && [ "$_spend_complete" = complete ] && [ "$_spend_cached_key" = "$_spend_key" ]; then
-      case "$nd15$nd1h$nd1d" in [01][01][01]) _spend_hit=1 ;; esac
-    fi
-  fi
-  if [ "$_spend_hit" = 0 ]; then
-    read -r s15 s1h s1d nd15 nd1h nd1d < <(calc_spent_all)
-    _spend_tmp="$SPEND_METRICS_FILE.$_TMP_TAG.tmp"
-    printf '2\n%s\n%s %s %s %s %s %s\ncomplete\n' "$_spend_key" "$s15" "$s1h" "$s1d" "$nd15" "$nd1h" "$nd1d" > "$_spend_tmp" && mv "$_spend_tmp" "$SPEND_METRICS_FILE"
-  fi
+  read -r s15 s1h s1d nd15 nd1h nd1d < <(calc_spent_all)
   # Allowances for 15m/1h/1d (Enterprise + loadavg=on only)
   _r_allow_15m="" _r_allow_1h="" _r_allow_1d=""
   if [ "$loadavg_mode" = "on" ] && [ -n "$_allow_1h" ] && [ "$_auth_error" != "1" ]; then
