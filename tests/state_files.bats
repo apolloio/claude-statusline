@@ -68,54 +68,35 @@ EOF
   grep -q 'my-unique-session' "$LOG_FILE"
 }
 
-@test "state: unchanged renders do not append duplicate usage rows" {
-  export CLAUDE_STATUSLINE_INSTANCE_ID=coalesce-test
+@test "state: unchanged renders still append a usage row each" {
+  export CLAUDE_STATUSLINE_INSTANCE_ID=append-test
   run_statusline "$(make_json session=stable cost=1.00 cwd=/tmp)"
-  run_statusline "$(make_json session=stable cost=1.00 cwd=/tmp)"
-  [ "$(wc -l < "$LOG_FILE" | tr -d ' ')" -eq 1 ]
-}
-
-@test "state: session, cost, and cwd changes each append a usage row" {
-  export CLAUDE_STATUSLINE_INSTANCE_ID=change-test
-  run_statusline "$(make_json session=a cost=1.00 cwd=/tmp)"
-  run_statusline "$(make_json session=a cost=1.01 cwd=/tmp)"
-  run_statusline "$(make_json session=a cost=1.01 cwd=/var)"
-  run_statusline "$(make_json session=b cost=1.01 cwd=/var)"
-  [ "$(wc -l < "$LOG_FILE" | tr -d ' ')" -eq 4 ]
-}
-
-@test "state: five-minute heartbeat appends an otherwise unchanged sample" {
-  export CLAUDE_STATUSLINE_INSTANCE_ID=heartbeat-test
-  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.heartbeat-test.cache"
-  run_statusline "$(make_json session=stable cost=1.00 cwd=/tmp)"
-  local old=$(( $(date +%s) - 301 )) tmp="$carry.tmp"
-  awk -v old="$old" 'NR==6{$0=old}{print}' "$carry" > "$tmp" && mv "$tmp" "$carry"
   run_statusline "$(make_json session=stable cost=1.00 cwd=/tmp)"
   [ "$(wc -l < "$LOG_FILE" | tr -d ' ')" -eq 2 ]
 }
 
-@test "state: carry cache lazily migrates from three to eight lines" {
-  export CLAUDE_STATUSLINE_INSTANCE_ID=migrate-test
-  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.migrate-test.cache"
-  printf 'legacy\n1.000000\n0\n' > "$carry"
-  run_statusline "$(make_json session=legacy cost=1.00 cwd=/tmp)"
-  [ "$(wc -l < "$carry" | tr -d ' ')" -eq 8 ]
-  [ "$(sed -n '1p' "$carry")" = legacy ]
+@test "state: carry file caches the workspace hash only for the same cwd" {
+  export CLAUDE_STATUSLINE_INSTANCE_ID=hash-test
+  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.hash-test.cache"
+  run_statusline "$(make_json session=h cost=1.00 cwd=/tmp)"
+  [ "$(sed -n '4p' "$carry")" = /tmp ]
+  [ "$(sed -n '5p' "$carry")" = "$(awk 'NR==1{print $4}' "$LOG_FILE")" ]
+  run_statusline "$(make_json session=h cost=1.00 cwd=/var)"
+  [ "$(sed -n '4p' "$carry")" = /var ]
+  local h1 h2
+  h1=$(awk 'NR==1{print $4}' "$LOG_FILE"); h2=$(awk 'NR==2{print $4}' "$LOG_FILE")
+  [ "$h1" != "$h2" ]
+  [ "$(sed -n '5p' "$carry")" = "$h2" ]
 }
 
-@test "state: baseline last_used is touched at most daily" {
-  export CLAUDE_STATUSLINE_INSTANCE_ID=touch-test
-  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.touch-test.cache"
-  run_statusline "$(make_json session=touch cost=1.00 cwd=/tmp)"
-  local first second old tmp="$carry.tmp"
-  first=$(awk -F'\t' '$1=="touch"{print $4}' "$SESSION_BASELINE_FILE")
-  run_statusline "$(make_json session=touch cost=1.00 cwd=/tmp)"
-  second=$(awk -F'\t' '$1=="touch"{print $4}' "$SESSION_BASELINE_FILE")
-  [ "$first" = "$second" ]
-  old=$(( $(date +%s) - 86401 ))
-  awk -v old="$old" 'NR==5{$0=old}{print}' "$carry" > "$tmp" && mv "$tmp" "$carry"
-  run_statusline "$(make_json session=touch cost=1.00 cwd=/tmp)"
-  [ "$(sed -n '5p' "$carry")" -gt "$old" ]
+@test "state: legacy three-line carry file keeps its carry" {
+  export CLAUDE_STATUSLINE_INSTANCE_ID=legacy-test
+  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.legacy-test.cache"
+  printf 'old-session\n2.000000\n1.000000\n' > "$carry"
+  run_statusline "$(make_json session=new-session cost=0.50 cwd=/tmp)"
+  [ "$(sed -n '1p' "$carry")" = new-session ]
+  [ "$(sed -n '3p' "$carry")" = 3.000000 ]
+  [ "$(wc -l < "$carry" | tr -d ' ')" -eq 5 ]
 }
 
 # ── Session baseline file ──────────────────────────────────────────────────────

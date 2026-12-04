@@ -110,7 +110,7 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 **Format:** one row per line: `<epoch_seconds> <session_id> <cost_usd> <workspace_hash>`  
 - `workspace_hash` = SHA-256 of `cwd` (fallback: `cksum` digest; fallback: `"empty"`).  
 **Purpose:** Time series for rolling 💸 spend windows (15m, 1h, 1d).  
-**Write:** append when the session, normalized cost, or CWD changes, or after a 300-second heartbeat. Repeated unchanged renders do not add duplicate rows. The workspace hash is computed only for a due sample and reused while CWD is unchanged.
+**Write:** appended unconditionally on every invocation with `NOW session_id cost workspace_hash`. The workspace hash is reused from the instance carry file (§4.3) while `cwd` is unchanged.  
 **Prune:** size-gated — run only when `file_size > LOG_PRUNE_SIZE_MAX` (≈256 KB). When triggered, keep:
 - All rows within the last 36 h.
 - One anchor per `session_id`: the single most-recent row older than 36 h for each unique `session_id`. Anchors let the window algorithm detect spend that started before the 36 h horizon without bloating the file.
@@ -125,15 +125,15 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 **Path:** `~/.claude/statusline-session-baselines.tsv`  
 **Format:** TSV, 4 columns: `session_id  baseline_cost  first_seen_epoch  last_used_epoch`  
 **Purpose:** ∑ˢ (cost since last `/clear`) — baseline is the `cost` at first sight of a session_id. Also **consumed** by the 💸 1d rolling-window math as a lower bound on the daily reference (see §8.7).  
-**Write:** upsert immediately for a new session. For an existing session, reuse the instance-cached baseline and update `last_used_epoch` at most once per 24 hours. Rewrites use the same per-process temp file + non-empty guard + atomic-rename pattern as the global log (see §4.1).
-**GC:** rows idle > 30 days are removed during the new-session/daily maintenance pass.
+**Write:** updated on every invocation (upsert by session_id, update `last_used_epoch`). Rewrites use the same per-process temp file + non-empty guard + atomic-rename pattern as the global log (see §4.1).  
+**GC:** ~1% of runs (`RANDOM % 100 == 0`) remove rows idle > 30 days.  
 **Locking:** same lock as global usage log (written in same atomic block).
 
 ### 4.3 Instance carry cache
 **Path:** `~/.claude/statusline-instance-carry.<instance_key>.cache`  
-**Format:** 8 lines: `session_id`, `last_cost`, `carry`, `baseline_cost`, `baseline_touch_epoch`, `last_log_epoch`, `last_cwd`, `workspace_hash`. The first three lines are unchanged; old three-line files migrate lazily on their next render.
+**Format:** 5 lines: `session_id`, `last_cost` (float), `carry` (float), `last_cwd`, `workspace_hash` (of `last_cwd`). Older three-line files are read as-is; lines 4–5 are added on the next write.  
 **Purpose:** ∑ⁱ (total cost across all `/clear` resets in this process) — Claude Code resets `cost.total_cost_usd` to 0 at each `/clear` while generating a new `session_id`, so this file carries the pre-/clear accumulated cost forward.  
-**Write:** overwrite only when content changes (no lock; the file is scoped to one instance).
+**Write:** every invocation (overwrite, no lock — the file is scoped to one instance). The rewrite also keeps the mtime fresh, which the stale-file reap below uses as the liveness signal.  
 **Detection:** session change (`session_id` differs from stored) OR cost decrease (`cost < last_cost - 0.001`) triggers accumulation: `carry += last_cost`. Otherwise `carry` is unchanged and `last_cost` is updated to current cost.  
 **Instance cost formula:** `instance_cost = carry + session_cost`.
 

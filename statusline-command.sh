@@ -400,78 +400,60 @@ NOW=$(date +%s)
 [ -z "$session_id" ] && session_id="anon"
 mkdir -p "$_CLAUDE_DIR"
 
-# Carry lines 1-3 are the original public format.  Lines 4-8 are a lazy,
-# backward-compatible hot-path cache for the baseline and log metadata.
-_cf_sid="" _cf_pcost="" _cf_carry="0" _cf_baseline="" _cf_touch="0"
-_cf_log_time="0" _cf_cwd="" _cf_ws_hash=""
-_first_instance_render=0
+# Carry file lines 1-3: session_id, last_cost, carry (§4.3). Lines 4-5 cache the
+# workspace hash for the last cwd, saving a hash fork on every render.
+_cf_sid="" _cf_pcost="" _cf_carry="" _cf_cwd="" _cf_ws_hash=""
+_first_instance_render=1
 if [ -f "$CARRY_FILE" ]; then
+  _first_instance_render=0
   {
     IFS= read -r _cf_sid; IFS= read -r _cf_pcost; IFS= read -r _cf_carry
-    IFS= read -r _cf_baseline; IFS= read -r _cf_touch; IFS= read -r _cf_log_time
     IFS= read -r _cf_cwd; IFS= read -r _cf_ws_hash
   } < "$CARRY_FILE"
-else
-  _first_instance_render=1
 fi
-: "${_cf_carry:=0}" "${_cf_touch:=0}" "${_cf_log_time:=0}"
+if [ -n "$_cf_ws_hash" ] && [ "$_cf_cwd" = "$cwd" ]; then
+  ws_hash="$_cf_ws_hash"
+else
+  ws_hash=$(workspace_hash "$cwd")
+fi
 
 baseline_cost="$cost"
-_baseline_due=1
-if [ "$_cf_sid" = "$session_id" ] && [ -n "$_cf_baseline" ]; then
-  baseline_cost="$_cf_baseline"
-  _baseline_due=0
-  [ $(( NOW - _cf_touch )) -ge 86400 ] 2>/dev/null && _baseline_due=1
-fi
 
-_log_due=0
-[ "$_cf_sid" != "$session_id" ] && _log_due=1
-[ "$_cf_pcost" != "$cost_6f" ] && _log_due=1
-[ "$_cf_cwd" != "$cwd" ] && _log_due=1
-[ $(( NOW - _cf_log_time )) -ge 300 ] 2>/dev/null && _log_due=1
-ws_hash="$_cf_ws_hash"
-
-if { [ "$_baseline_due" = 1 ] || [ "$_log_due" = 1 ]; } && _acquire_lock; then
+if _acquire_lock; then
   trap _release_lock EXIT
 
   # ── Session baseline upsert (§4.2) ─────────────────────────────────────────
-  if [ "$_baseline_due" = 1 ]; then
-    existing_baseline=""
-    [ -f "$BASELINE_FILE" ] && existing_baseline=$(awk -F'\t' -v sid="$session_id" '$1==sid{print $2;exit}' "$BASELINE_FILE")
+  existing_baseline=""
+  [ -f "$BASELINE_FILE" ] && \
+    existing_baseline=$(awk -F'\t' -v sid="$session_id" '$1==sid{print $2;exit}' "$BASELINE_FILE")
+
+  if [ -n "$existing_baseline" ]; then
+    baseline_cost="$existing_baseline"
     cutoff_30d=$(( NOW - BASELINE_TTL ))
     _bt="$BASELINE_FILE.$_TMP_TAG.tmp"
-    if [ -n "$existing_baseline" ]; then
-      baseline_cost="$existing_baseline"
-      if awk -F'\t' -v OFS='\t' -v sid="$session_id" -v now="$NOW" -v cutoff="$cutoff_30d" '
+    if [ $(( RANDOM % 100 )) -eq 0 ]; then
+      awk -F'\t' -v OFS='\t' -v sid="$session_id" -v now="$NOW" -v cutoff="$cutoff_30d" '
         $1==sid { $4=now }
         $4+0 >= cutoff { print }
-      ' "$BASELINE_FILE" > "$_bt" && [ -s "$_bt" ]; then mv "$_bt" "$BASELINE_FILE"; else rm -f "$_bt"; fi
+      ' "$BASELINE_FILE" > "$_bt" && [ -s "$_bt" ] && mv "$_bt" "$BASELINE_FILE" || rm -f "$_bt"
     else
-      baseline_cost="$cost"
-      if [ -f "$BASELINE_FILE" ]; then
-        awk -F'\t' -v cutoff="$cutoff_30d" '$4+0 >= cutoff' "$BASELINE_FILE" > "$_bt" || :
-        printf '%s\t%s\t%d\t%d\n' "$session_id" "$cost_6f" "$NOW" "$NOW" >> "$_bt"
-        mv "$_bt" "$BASELINE_FILE"
-      else
-        printf '%s\t%s\t%d\t%d\n' "$session_id" "$cost_6f" "$NOW" "$NOW" > "$BASELINE_FILE"
-      fi
+      awk -F'\t' -v OFS='\t' -v sid="$session_id" -v now="$NOW" '
+        $1==sid { $4=now }
+        { print }
+      ' "$BASELINE_FILE" > "$_bt" && [ -s "$_bt" ] && mv "$_bt" "$BASELINE_FILE" || rm -f "$_bt"
     fi
-    _cf_touch="$NOW"
+  else
+    baseline_cost="$cost"
+    printf '%s\t%s\t%d\t%d\n' "$session_id" "$cost_6f" "$NOW" "$NOW" >> "$BASELINE_FILE"
   fi
 
   # ── Global usage log append + prune (§4.1) ─────────────────────────────────
-  if [ "$_log_due" = 1 ]; then
-    if [ "$cwd" != "$_cf_cwd" ] || [ -z "$ws_hash" ]; then
-      ws_hash=$(workspace_hash "$cwd")
-    fi
-    printf '%d %s %s %s\n' "$NOW" "$session_id" "$cost_6f" "$ws_hash" >> "$LOG_FILE"
-    _cf_log_time="$NOW"
-  fi
+  printf '%d %s %s %s\n' "$NOW" "$session_id" "$cost_6f" "$ws_hash" >> "$LOG_FILE"
 
-  if [ "$_log_due" = 1 ] && [ "$(_fsize "$LOG_FILE")" -gt "$LOG_PRUNE_SIZE_MAX" ]; then
+  if [ "$(_fsize "$LOG_FILE")" -gt "$LOG_PRUNE_SIZE_MAX" ]; then
     _lt="$LOG_FILE.$_TMP_TAG.tmp"
     cutoff_36h=$(( NOW - LOG_PRUNE_WINDOW ))
-    if awk -v cutoff="$cutoff_36h" '
+    awk -v cutoff="$cutoff_36h" '
       NF >= 4 {
         t = $1 + 0; sid = $2
         if (t >= cutoff) {
@@ -484,7 +466,7 @@ if { [ "$_baseline_due" = 1 ] || [ "$_log_due" = 1 ]; } && _acquire_lock; then
         for (sid in anc_row) print anc_row[sid]
         for (i = 1; i <= nr; i++) print recent[i]
       }
-    ' "$LOG_FILE" | sort -n > "$_lt" && [ -s "$_lt" ]; then mv "$_lt" "$LOG_FILE"; else rm -f "$_lt"; fi
+    ' "$LOG_FILE" | sort -n > "$_lt" && [ -s "$_lt" ] && mv "$_lt" "$LOG_FILE" || rm -f "$_lt"
   fi
 
   _release_lock
@@ -513,10 +495,8 @@ else
   find "$_CLAUDE_DIR" -maxdepth 1 -name 'statusline-instance-carry.*.cache' -mtime +1 -delete 2>/dev/null
   rm -f "$_CLAUDE_DIR/statusline-instance-carry.cache"
 fi
-printf -v _carry_new '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' "$session_id" "$cost_6f" "$instance_carry" "$baseline_cost" "$_cf_touch" "$_cf_log_time" "$cwd" "$ws_hash"
-_carry_old=""
-[ -f "$CARRY_FILE" ] && _carry_old=$(<"$CARRY_FILE")
-[ "$_carry_new" = "$_carry_old" ] || printf '%s\n' "$_carry_new" > "$CARRY_FILE"
+# Rewritten every render: its mtime is the liveness signal for the stale-file reap.
+printf '%s\n%s\n%s\n%s\n%s\n' "$session_id" "$cost_6f" "$instance_carry" "$cwd" "$ws_hash" > "$CARRY_FILE"
 instance_cost=$(awk -v carry="$instance_carry" -v sess="$session_cost" \
   'BEGIN{printf "%.6f", carry+0 + sess+0}')
 
