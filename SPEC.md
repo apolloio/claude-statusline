@@ -29,6 +29,7 @@ All fields are optional with defined fallbacks.
 | `model.display_name` | string | `""` | Human model name, e.g. `"Sonnet 4.6"` |
 | `context_window.used_percentage` | number 0–100 | `""` | Percent of context used |
 | `context_window.context_window_size` | integer | `""` | Window size in tokens |
+| `context_window.total_input_tokens` | integer | `""` | Tokens in context (input + cache reads/writes) |
 | `cost.total_cost_usd` | float | `0` | Cumulative cost for this instance |
 | `version` | string | `"2.1.76"` | Claude Code CLI version (sent in OAuth User-Agent) |
 | `session_id` | string | `""` | Unique per conversation; new after `/clear` |
@@ -378,8 +379,12 @@ attachment-type text is a false positive.
 
 **Computed values:**
 - `used_int` = integer part of `used_percentage`
-- `W` = `context_window_size` (fallback `200000` if empty/zero)
-- `used_tokens` = `round(W × used_int / 100)`
+- `w` = `context_window_size` (fallback `200000` if empty/zero)
+- `t` = `context_window.total_input_tokens`
+- Since Claude Code v2.1.336, `used_percentage` (`p`) is relative to the auto-compact window (e.g. 400k on 1M models), which the payload does not report. `tol` = `0.5` for integer `p`, `0.05` otherwise.
+  - `t > 0`, `p = 0` → `used_tokens` = `t`, `W` = `w`
+  - `t > 0`, `p > 0`, `t×100/(p+tol) ≤ w` → `used_tokens` = `t`; band = `[t×100/(p+tol), t×100/(p−tol)]`; `W` = `w` if in band, else the first multiple of 100k, 50k, 10k, 1k nearest to `t×100/p` that is in band, else `round(t×100/p)`; capped at `w`
+- Otherwise (`t` absent/0, or `t×100/(p+tol) > w` — the cumulative `total_input_tokens` of older Claude Code): `W` = `w`, `used_tokens` = `round(W × used_int / 100)`
 - `used_k` = `fmt_ctx_k(used_tokens)` — if ≥1000 prints `Nk`, else prints `N`
 - `win_k` = `fmt_ctx_k(W)`
 
