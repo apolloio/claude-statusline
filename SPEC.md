@@ -146,14 +146,7 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 - If `CLAUDE_STATUSLINE_INSTANCE_ID` is set, it is used verbatim as the key (advanced/testing override).
 - Otherwise, walk the `ppid` chain from `$$` (max 4 hops, same idiom as `_term_width_from_ancestor_pty()` in §11). At each hop, the ancestor's `comm` basename is checked; the first ancestor named `claude` supplies the key `<pid>-<lstart digits>` (the process start time, digits only, guards against a recycled pid reattaching to a dead instance's carry — the original bug).
 - **Fallbacks**, in order: if no ancestor named `claude` is found within 4 hops, the hop-1 parent's `<pid>-<lstart digits>` is used (covers wrapper-shell statusline configs); if `ps` yields nothing at all, the literal key `shared` is used.
-- **Stale-file reap:** on an instance's first render, carry files idle for a day and transcript metric caches idle for seven days are removed; the pre-fix global carry file is also removed if present.
-
-### 4.3.1 Transcript metrics cache
-**Path:** `~/.claude/statusline-transcript-metrics.<path_hash>.cache`
-**Purpose:** cache token totals, sorted user→assistant latency state, and the raw-substring Ultracode state so unchanged renders avoid rescanning JSONL history.
-**Invalidation:** rebuild on schema mismatch, corruption, replacement, truncation, same-size rewrite with a changed mtime, newly enabled historical signal, or an appended timestamp preceding cached events. Complete append-only suffixes merge incrementally; an incomplete final JSONL record remains unprocessed until its newline arrives.
-**Concurrency:** updates use a per-transcript mkdir lock and atomic rename. After brief contention, the renderer performs a correct uncached scan instead of waiting.
-**GC:** caches unused for seven days are reaped on per-instance cold-start cleanup.
+- **Stale-file reap:** on an instance's first render, carry files idle for a day are removed; the pre-fix global carry file is also removed if present.
 
 ### 4.3 OAuth usage cache
 **Path:** `~/.claude/statusline-usage-cache.json`  
@@ -428,7 +421,6 @@ Line 2 **starts** with `SPACE` (U+200B) + `"  "` (two spaces).
 ### 8.1 Performance badge (optional)
 
 Shown when `CLAUDE_STATUSLINE_PERF_BADGE != "off"` and `transcript_path` is readable.
-Cache and latency are produced by the shared incremental processor in §4.3.1; Ultracode consumes the same scan. If both performance and Ultracode consumers are disabled, no transcript metadata or content is read.
 
 #### 8.1.1 Cache hit rate (skipped when mode = `latency_only`)
 From transcript JSONL, sum across all entries:

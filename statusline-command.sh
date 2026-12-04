@@ -154,16 +154,6 @@ workspace_hash() {
   printf '%s' "$h"
 }
 
-# Stable, dependency-free hash for internal transcript cache filenames.
-_path_hash() {
-  local value=$1 hash=5381 i ch code
-  for ((i=0; i<${#value}; i++)); do
-    ch=${value:i:1}; printf -v code '%d' "'$ch"
-    hash=$(( hash * 33 + code ))
-  done
-  if (( hash < 0 )); then _PATH_HASH_RESULT="n$(( -hash ))"; else _PATH_HASH_RESULT="p${hash}"; fi
-}
-
 # _mtime(path) — file mtime epoch (GNU stat first: -f on Linux means filesystem stat and exits 0
 # with garbage output, so GNU -c %Y must come before BSD -f %m)
 _mtime() {
@@ -195,174 +185,6 @@ _pair_identity() {
   else
     stat -c '%i|%y|%s' "$1" "$2" 2>/dev/null
   fi
-}
-
-# _transcript_raw_metrics reads complete JSONL records from stdin and prints
-# hits, total, latency sum/count, final event and raw-substring ultracode state.
-# The raw matching is intentional: it preserves the documented last-event-wins
-# behaviour for attachment text without changing existing ultracode semantics.
-_transcript_raw_metrics() {
-  jq -Rrs '
-    def role:
-      if (.type == "user" or .type == "human") then "user"
-      elif .type == "assistant" then "assistant"
-      elif ((.message.role // .role // "") == "user" or (.message.role // .role // "") == "human") then "user"
-      elif ((.message.role // .role // "") == "assistant") then "assistant"
-      else null end;
-    def number_ts:
-      if type == "number" then .
-      elif type == "string" then tonumber? else null end
-      | if . == null then null else until(. <= 9999999999; . / 1000) end;
-    def iso_ts:
-      sub("\\.[0-9]+(?=(Z|[+-][0-9]{2}:[0-9]{2})$)"; "")
-      | capture("^(?<base>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?<zone>Z|(?<sign>[+-])(?<oh>[0-9]{2}):(?<om>[0-9]{2}))$")?
-      | if . == null then null else
-          (.base | strptime("%Y-%m-%dT%H:%M:%S") | mktime) as $base
-          | if .zone == "Z" then $base else
-              ((.oh|tonumber) * 3600 + (.om|tonumber) * 60) as $off
-              | $base + (if .sign == "+" then -$off else $off end)
-            end
-        end;
-    def ts:
-      .timestamp as $t |
-      if ($t == null or ($t|type) == "boolean") then null
-      elif ($t|type) == "number" then ($t|number_ts)
-      elif ($t|type) == "string" then
-        (($t | iso_ts) // ($t|number_ts))
-      elif ($t|type) == "object" then
-        ($t.unix // $t.seconds // $t.sec // $t.time // $t.milliseconds // $t.ms // null | number_ts)
-      else null end;
-    . as $raw |
-    ($raw | rindex("\n")) as $nl |
-    (if $nl == null then "" else $raw[0:$nl + 1] end) as $complete |
-    ($complete | split("\n")[:-1]) as $lines |
-    [$lines[] | {raw: ., o: fromjson?} | select(.o != null)] as $rows |
-    (reduce $rows[] as $r ({h:0,t:0};
-      ($r.o.message.usage // $r.o.toolUseResult.usage // null) as $u |
-      if $u == null then . else .h += ($u.cache_read_input_tokens // 0) | .t += (($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)) end)) as $tokens |
-    [$rows | to_entries[] | . as $e | ($e.value.o | role) as $r | ($e.value.o | ts) as $t | select($r != null and $t != null) | {r:$r,t:$t,i:$e.key}] | sort_by(.t,.i) as $events |
-    (reduce $events[] as $e ({sum:0,n:0,prev:null};
-      if (.prev != null and .prev.r == "user" and $e.r == "assistant") then
-        ($e.t - .prev.t) as $d | if $d > 0 and $d < 86400 then .sum += $d | .n += 1 else . end
-      else . end | .prev = $e)) as $lat |
-    (reduce $rows[] as $r ({seen:0,state:0};
-      if ($r.raw|contains("\"type\":\"ultra_effort_enter\"")) then {seen:1,state:1}
-      elif ($r.raw|contains("\"type\":\"ultra_effort_exit\"")) then {seen:1,state:0}
-      else . end)) as $uc |
-    [ $tokens.h, $tokens.t, $lat.sum, $lat.n,
-      ($events[0].t // "-"), ($events[0].r // "-"),
-      ($lat.prev.t // "-"), ($lat.prev.r // "-"),
-      $uc.seen, $uc.state, ($complete|utf8bytelength),
-      (if $complete == "" then "-" else ($complete[-128:] | @base64) end),
-      ($complete[-128:] | utf8bytelength) ] | @tsv
-  ' 2>/dev/null
-}
-
-_base64_nowrap() {
-  if [[ "$OSTYPE" == darwin* || "$OSTYPE" == *bsd* ]]; then base64 -b 0
-  else base64 -w 0
-  fi
-}
-
-# Shared, incremental transcript cache.  Cache payload is deliberately plain
-# TSV for Bash 3.2 portability; line 1 is a schema/version guard.
-_transcript_metrics() {
-  local path="$1" need_cache="$2" need_latency="$3" inode mtime size key cache lock
-  local v ci cm cs offset cv lv hits total lsum lcount last_ts last_role uc used
-  local sh st ss sn first_ts first_role slast_ts slast_role useen suc consumed sig siglen old_sig old_siglen
-  local rebuild=0 append=0 locked=0
-  IFS='|' read -r inode mtime size _identity_epoch < <(_file_identity "$path")
-  _path_hash "$path"; key=$_PATH_HASH_RESULT
-  cache="$_CLAUDE_DIR/statusline-transcript-metrics.${key}.cache"
-  lock="${cache}.lock"
-  if [ -f "$cache" ]; then
-    {
-      IFS= read -r v; IFS= read -r ci; IFS= read -r cm; IFS= read -r cs; IFS= read -r offset
-      IFS= read -r cv; IFS= read -r lv; IFS= read -r hits; IFS= read -r total
-      IFS= read -r lsum; IFS= read -r lcount; IFS= read -r last_ts; IFS= read -r last_role
-      IFS= read -r uc; IFS= read -r used; IFS= read -r sig; IFS= read -r siglen
-    } < "$cache"
-    if [ "$v" != "4" ] || [ "$ci" != "$inode" ] ||
-       ! [[ "$cs" =~ ^[0-9]+$ && "$offset" =~ ^[0-9]+$ && "$hits" =~ ^[0-9]+([.][0-9]+)?$ && "$total" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
-       ! [[ "$used" =~ ^[0-9]+$ ]] ||
-       [ "$size" -lt "$offset" ] 2>/dev/null; then
-      rebuild=1
-    elif [ "$size" -eq "$cs" ] 2>/dev/null; then
-      [ "$mtime" = "$cm" ] || rebuild=1
-    else
-      append=1
-    fi
-  else
-    rebuild=1
-  fi
-
-  [ "$need_cache" = 1 ] && [ "${cv:-0}" != 1 ] && rebuild=1
-  [ "$need_latency" = 1 ] && [ "${lv:-0}" != 1 ] && rebuild=1
-
-  if [ "$rebuild" = 0 ] && [ "$append" = 0 ]; then
-    if [ $(( NOW - used )) -ge 86400 ] 2>/dev/null && mkdir "$lock" 2>/dev/null; then
-      _tm_tmp="$cache.$_TMP_TAG.tmp"
-      printf '4\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$inode" "$mtime" "$size" "$offset" "$cv" "$lv" "$hits" "$total" "$lsum" "$lcount" "$last_ts" "$last_role" "$uc" "$NOW" "$sig" "$siglen" > "$_tm_tmp" && mv "$_tm_tmp" "$cache"
-      rmdir "$lock" 2>/dev/null
-    fi
-    _TM_RESULT="$hits"$'\t'"$total"$'\t'"$lsum"$'\t'"$lcount"$'\t'"$uc"
-    return
-  fi
-
-  if [ "$append" = 1 ] && [ "${siglen:-0}" -gt 0 ] 2>/dev/null; then
-    _source_sig=$(dd if="$path" bs=1 skip=$(( offset - siglen )) count="$siglen" 2>/dev/null | _base64_nowrap)
-    [ "$_source_sig" = "$sig" ] || { rebuild=1; append=0; }
-  fi
-
-  # Serialize updates briefly.  Contention never blocks the prompt: after two
-  # attempts, compute a correct uncached result and leave the winner's cache alone.
-  mkdir "$lock" 2>/dev/null && locked=1
-  if [ "$locked" = 0 ]; then
-    sleep 0.02
-    mkdir "$lock" 2>/dev/null && locked=1
-  fi
-  if [ "$locked" = 0 ]; then
-    IFS=$'\t' read -r hits total lsum lcount first_ts first_role last_ts last_role useen uc consumed sig siglen < <(_transcript_raw_metrics < "$path")
-    _TM_RESULT="${hits:-0}"$'\t'"${total:-0}"$'\t'"${lsum:-0}"$'\t'"${lcount:-0}"$'\t'"${uc:-0}"
-    return
-  fi
-
-  if [ "$append" = 1 ]; then
-    old_sig=$sig; old_siglen=$siglen
-    IFS=$'\t' read -r sh st ss sn first_ts first_role slast_ts slast_role useen suc consumed sig siglen < <(tail -c "+$(( offset + 1 ))" "$path" 2>/dev/null | _transcript_raw_metrics)
-    : "${sh:=0}" "${st:=0}" "${ss:=0}" "${sn:=0}" "${useen:=0}" "${consumed:=0}"
-    [ "$consumed" -gt 0 ] 2>/dev/null || { sig=$old_sig; siglen=$old_siglen; }
-    if [ "$first_ts" != - ] && [ "$last_ts" != - ] && awk -v a="$first_ts" -v b="$last_ts" 'BEGIN{exit(a<b?0:1)}'; then
-      rebuild=1
-    else
-      hits=$(awk -v a="$hits" -v b="$sh" 'BEGIN{print a+b}')
-      total=$(awk -v a="$total" -v b="$st" 'BEGIN{print a+b}')
-      lsum=$(awk -v a="$lsum" -v b="$ss" 'BEGIN{print a+b}')
-      lcount=$(( ${lcount:-0} + ${sn:-0} ))
-      if [ "$last_role" = user ] && [ "$first_role" = assistant ]; then
-        _boundary=$(awk -v a="$first_ts" -v b="$last_ts" 'BEGIN{d=a-b; if(d>0&&d<86400) print d}')
-        if [ -n "$_boundary" ]; then
-          lsum=$(awk -v a="$lsum" -v b="$_boundary" 'BEGIN{print a+b}')
-          lcount=$(( lcount + 1 ))
-        fi
-      fi
-      [ "$slast_ts" != - ] && { last_ts="$slast_ts"; last_role="$slast_role"; }
-      [ "$useen" = 1 ] && uc="$suc"
-      offset=$(( offset + consumed ))
-    fi
-  fi
-  if [ "$rebuild" = 1 ]; then
-    IFS=$'\t' read -r hits total lsum lcount first_ts first_role last_ts last_role useen uc consumed sig siglen < <(_transcript_raw_metrics < "$path")
-    offset=${consumed:-0}
-  fi
-  : "${hits:=0}" "${total:=0}" "${lsum:=0}" "${lcount:=0}" "${uc:=0}"
-  cv=$(( ${cv:-0} || need_cache )); lv=$(( ${lv:-0} || need_latency ))
-  _tm_tmp="$cache.$_TMP_TAG.tmp"
-  printf '4\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$inode" "$mtime" "$size" "$offset" "$cv" "$lv" "$hits" "$total" "$lsum" "$lcount" "$last_ts" "$last_role" "$uc" "$NOW" "$sig" "$siglen" > "$_tm_tmp" && mv "$_tm_tmp" "$cache"
-  rmdir "$lock" 2>/dev/null
-  if [ "$need_cache" = 0 ]; then hits=0; total=0; fi
-  if [ "$need_latency" = 0 ]; then lsum=0; lcount=0; fi
-  _TM_RESULT="$hits"$'\t'"$total"$'\t'"$lsum"$'\t'"$lcount"$'\t'"$uc"
 }
 
 # _env_opt VAR_NAME default val1 val2 … — case-fold + validate env var (bash 3.2 safe)
@@ -698,7 +520,6 @@ else
   # First render for this instance: reap dead instances' carry files and the
   # pre-fix global one (which caused stale carry to leak across instances).
   find "$_CLAUDE_DIR" -maxdepth 1 -name 'statusline-instance-carry.*.cache' -mtime +1 -delete 2>/dev/null
-  find "$_CLAUDE_DIR" -maxdepth 1 -name 'statusline-transcript-metrics.*.cache' -mtime +7 -delete 2>/dev/null
   rm -f "$_CLAUDE_DIR/statusline-instance-carry.cache"
 fi
 printf -v _carry_new '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' "$session_id" "$cost_6f" "$instance_carry" "$baseline_cost" "$_cf_touch" "$_cf_log_time" "$cwd" "$ws_hash"
@@ -952,13 +773,14 @@ _TERM_W_RAW=$_TERM_W   # save pre-floor value for line 2 adaptive truncation
 # user prompt is built, so a fresh toggle shows up one prompt late. Switch to a jq pass on
 # .attachment.type if either bites.
 _ultracode=0
-_tm_cache=0 _tm_latency=0 _tm_need_uc=0
-case "$perf_mode" in on) _tm_cache=1; _tm_latency=1 ;; cache_only) _tm_cache=1 ;; latency_only) _tm_latency=1 ;; esac
-[ "$ultracode_mode" != "off" ] && [ "$effort_level" = "xhigh" ] && _tm_need_uc=1
-if { [ "$_tm_cache" = 1 ] || [ "$_tm_latency" = 1 ] || [ "$_tm_need_uc" = 1 ]; } && [ -r "$transcript_path" ]; then
-  _transcript_metrics "$transcript_path" "$_tm_cache" "$_tm_latency"
-  IFS=$'\t' read -r _tm_hits _tm_total _tm_sum _tm_count _tm_uc <<< "$_TM_RESULT"
-  [ "$_tm_need_uc" = 1 ] && [ "$_tm_uc" = 1 ] && _ultracode=1
+if [ "$ultracode_mode" != "off" ] && [ "$effort_level" = "xhigh" ] && \
+   [ -n "$transcript_path" ] && [ -f "$transcript_path" ] && [ -r "$transcript_path" ]; then
+  _ultracode=$(awk '
+    /"type":"ultra_effort_enter"/ { s = 1 }
+    /"type":"ultra_effort_exit"/  { s = 0 }
+    END { print s + 0 }
+  ' "$transcript_path" 2>/dev/null)
+  [ "$_ultracode" = "1" ] || _ultracode=0
 fi
 
 # Estimate chars consumed by fixed elements (model, effort, fast, thinking, ctx, leading space).
@@ -1177,12 +999,6 @@ else
 fi
 
 # ── Performance badge computation (§8.1, §3.1) ────────────────────────────────
-_decimal_millis() {
-  local value=$1 whole=${1%%.*} frac
-  frac=${value#*.}; [ "$frac" = "$value" ] && frac=""
-  frac="${frac}000"; _MILLIS_RESULT=$(( 10#${whole:-0} * 1000 + 10#${frac:0:3} ))
-}
-
 _build_perf_badge() {
   local level="$1"
   local cols=("$DOT_GREEN" "$DOT_YELLOW" "$DOT_ORANGE" "$DOT_RED")
@@ -1200,22 +1016,37 @@ _build_perf_badge() {
 perf_badge=""
 if [ "$perf_mode" != "off" ]; then
   cache_level=-1 latency_level=-1
-  if [ -n "$transcript_path" ] && [ -r "$transcript_path" ] && [ -n "${_tm_total:-}" ]; then
-    if [ "$_tm_total" -gt 0 ] 2>/dev/null; then
-      if (( _tm_hits * 100 >= _tm_total * 95 )); then cache_level=0
-      elif (( _tm_hits * 100 >= _tm_total * 90 )); then cache_level=1
-      elif (( _tm_hits * 100 >= _tm_total * 75 )); then cache_level=2
-      else cache_level=3
-      fi
-    fi
-    if [ "$_tm_count" -gt 0 ] 2>/dev/null; then
-      _decimal_millis "$_tm_sum"
-      if (( _MILLIS_RESULT <= _tm_count * 10000 )); then latency_level=0
-      elif (( _MILLIS_RESULT <= _tm_count * 30000 )); then latency_level=1
-      elif (( _MILLIS_RESULT <= _tm_count * 60000 )); then latency_level=2
-      else latency_level=3
-      fi
-    fi
+  if [ -n "$transcript_path" ] && [ -f "$transcript_path" ] && [ -r "$transcript_path" ]; then
+    # Levels are computed in jq (same thresholds as §8.1) to avoid two extra awk forks.
+    read -r cache_level latency_level < <(jq -rs '
+      def usage: (.message.usage // .toolUseResult.usage // null);
+      def ts:
+        .timestamp as $t |
+        if   ($t | type) == "number" then (if $t > 1e12 then $t/1000 else $t end)
+        elif ($t | type) == "string" then ($t | fromdateiso8601? // null)
+        elif ($t | type) == "object" then ($t.epoch // $t.seconds // null)
+        else null end;
+      . as $rows
+      | ([$rows[] | usage | select(. != null)]) as $u
+      | ([$u[] | (.cache_read_input_tokens // 0)] | add // 0) as $hits
+      | ([$u[] | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)] | add // 0) as $total
+      | (if $total > 0 then ($hits * 100.0 / $total) else null end) as $hit_rate
+      # Single pass: each assistant row pairs with the most recent earlier user row (O(n)).
+      | (reduce $rows[] as $row ({u: null, s: 0, n: 0};
+           if $row.type == "user" then (($row | ts) as $t | if $t != null then .u = $t else . end)
+           elif $row.type == "assistant" then
+             ($row | ts) as $a_ts
+             | if .u != null and $a_ts != null and ($a_ts - .u) > 0 and ($a_ts - .u) < 86400
+               then .s += ($a_ts - .u) | .n += 1
+               else . end
+           else . end
+        )) as $lat
+      | (if $lat.n > 0 then ($lat.s / $lat.n) else null end) as $avg_resp
+      | [ (if $hit_rate == null then -1 elif $hit_rate >= 95 then 0 elif $hit_rate >= 90 then 1 elif $hit_rate >= 75 then 2 else 3 end),
+          (if $avg_resp == null then -1 elif $avg_resp <= 10 then 0 elif $avg_resp <= 30 then 1 elif $avg_resp <= 60 then 2 else 3 end) ]
+      | @tsv
+    ' "$transcript_path" 2>/dev/null)
+    : "${cache_level:=-1}" "${latency_level:=-1}"
   fi
 
   case "$perf_mode" in
