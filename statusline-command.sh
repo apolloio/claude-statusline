@@ -95,6 +95,7 @@ input=$(cat)
   IFS= read -r session_id
   IFS= read -r transcript_path
   IFS= read -r version
+  IFS= read -r input_tokens
 } < <(jq -r '
     (.workspace.current_dir // .cwd // ""),
     (.model.display_name // ""),
@@ -106,7 +107,8 @@ input=$(cat)
     ((.cost.total_cost_usd // 0) | tostring),
     (.session_id // ""),
     (.transcript_path // ""),
-    (.version // "2.1.76")
+    (.version // "2.1.76"),
+    ((.context_window.total_input_tokens // "") | tostring)
   ' <<< "$input" 2>/dev/null | tr -d '\r')
 cost="${cost:-0}"
 # awk-normalized cost: always "." decimal, 6dp — safe for bash printf %.6f in any locale
@@ -809,14 +811,28 @@ if [ -z "$used_pct" ]; then
 else
   used_int="${used_pct%%.*}"
 
-  # Window size fallback
-  W="$window_size"
-  if [ -z "$W" ] || [ "$W" -eq 0 ] 2>/dev/null; then
-    W=200000
-  fi
-
-  # Token counts
-  used_tokens=$(awk -v w="$W" -v u="$used_int" 'BEGIN { printf "%d", int((w*u/100)+0.5) }')
+  # Since Claude Code v2.1.336 used_percentage is relative to the auto-compact window,
+  # which the payload omits — infer it from total_input_tokens (see SPEC §7.7).
+  read -r used_tokens W < <(awk -v w="$window_size" -v p="$used_pct" -v t="$input_tokens" '
+    function inband(c) { return c > 0 && c >= lo && c <= hi }
+    BEGIN {
+      w += 0; p += 0; t += 0
+      if (w <= 0) w = 200000
+      if (t > 0 && p <= 0) { printf "%d %d\n", t, w; exit }
+      tol = (p == int(p)) ? 0.5 : 0.05
+      lo = (t > 0) ? t*100/(p+tol) : 0
+      # lo > w: pre-2.1.336 cumulative total_input_tokens — not the current context size
+      if (t <= 0 || lo > w) { printf "%d %d\n", int(w*int(p)/100 + 0.5), w; exit }
+      hi = (p > tol) ? t*100/(p-tol) : 1e18; mid = t*100/p
+      W = int(mid + 0.5)
+      if (inband(w)) W = w
+      else {
+        split("100000 50000 10000 1000", steps, " ")
+        for (i = 1; i <= 4; i++) { c = int(mid/steps[i] + 0.5)*steps[i]; if (inband(c)) { W = c; break } }
+      }
+      if (W > w) W = w
+      printf "%d %d\n", t, W
+    }')
   used_k=$(fmt_ctx_k "$used_tokens")
   win_k=$(fmt_ctx_k "$W")
 

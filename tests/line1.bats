@@ -446,6 +446,32 @@ load test_helper
   assert_raw_line1_contains "${ANSI_BLUE}"
 }
 
+@test "line1: ctx infers auto-compact window from total_input_tokens" {
+  # Claude Code >= 2.1.336: 39% is relative to a 400k auto-compact window, not the 1M model window
+  run_statusline '{"model":{"display_name":"Fable 5.2"},"context_window":{"used_percentage":39,"context_window_size":1000000,"total_input_tokens":154800},"workspace":{"current_dir":"/tmp"}}'
+  assert_line1_contains "ctx:155k/400k"
+}
+
+@test "line1: ctx keeps model window when percentage matches it" {
+  run_statusline '{"model":{"display_name":"Fable 5.2"},"context_window":{"used_percentage":50,"context_window_size":1000000,"total_input_tokens":500000},"workspace":{"current_dir":"/tmp"}}'
+  assert_line1_contains "ctx:500k/1000k"
+}
+
+@test "line1: ctx shows tokens over model window at 0%" {
+  run_statusline '{"model":{"display_name":"Fable 5.2"},"context_window":{"used_percentage":0,"context_window_size":1000000,"total_input_tokens":1500},"workspace":{"current_dir":"/tmp"}}'
+  assert_line1_contains "ctx:2k/1000k"
+}
+
+@test "line1: ctx uses narrow band for fractional percentage" {
+  run_statusline '{"model":{"display_name":"Fable 5.2"},"context_window":{"used_percentage":0.1,"context_window_size":1000000,"total_input_tokens":400},"workspace":{"current_dir":"/tmp"}}'
+  assert_line1_contains "ctx:400/400k"
+}
+
+@test "line1: ctx ignores cumulative total_input_tokens from older Claude Code" {
+  run_statusline '{"model":{"display_name":"Sonnet 4.6"},"context_window":{"used_percentage":40,"context_window_size":200000,"total_input_tokens":2400000},"workspace":{"current_dir":"/tmp"}}'
+  assert_line1_contains "ctx:80k/200k"
+}
+
 @test "line1: shows dash when context_window field missing" {
   run_statusline '{"session_id":"s1","model":{"display_name":"Sonnet 4.6"},"cost":{"total_cost_usd":0},"workspace":{"current_dir":"/tmp"}}'
   assert_line1_contains "ctx:—"
