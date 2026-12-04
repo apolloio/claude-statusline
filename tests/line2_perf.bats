@@ -187,3 +187,29 @@ load test_helper
   run_statusline "$(make_json transcript="$t")"
   assert_raw_line2_contains "${ANSI_DOT_GREEN}"
 }
+
+@test "perf: each assistant row pairs with the most recent earlier user row" {
+  local t="$BATS_TEST_TMPDIR/t_multi_assistant.jsonl"
+  local now; now=$(date +%s)
+  # Deltas 5s and 100s → avg 52.5s → orange (not 5s/green from first reply only)
+  make_transcript "$t" \
+    "user:$((now - 200)):5:0:95" \
+    "assistant:$((now - 195)):0:0:0" \
+    "assistant:$((now - 100)):0:0:0"
+  run_statusline "$(make_json transcript="$t")"
+  assert_raw_line2_contains "${ANSI_DOT_ORANGE}"
+}
+
+@test "perf: long transcript renders in linear time" {
+  local t="$BATS_TEST_TMPDIR/t_long.jsonl"
+  local now; now=$(date +%s)
+  awk -v now="$now" 'BEGIN { for (i = 0; i < 3000; i++) {
+    printf "{\"type\":\"user\",\"timestamp\":%d}\n", now - 9000 + 3*i
+    printf "{\"type\":\"assistant\",\"timestamp\":%d,\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":95}}}\n", now - 8998 + 3*i
+  } }' > "$t"
+  local start=$SECONDS
+  run_statusline "$(make_json transcript="$t")"
+  # Quadratic pairing took ~20s for 6000 rows; linear takes well under 1s.
+  [ $(( SECONDS - start )) -lt 10 ]
+  assert_raw_line2_contains "${ANSI_DOT_GREEN}"
+}
