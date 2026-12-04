@@ -937,18 +937,17 @@ if [ "$perf_mode" != "off" ]; then
       | ([$u[] | (.cache_read_input_tokens // 0)] | add // 0) as $hits
       | ([$u[] | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)] | add // 0) as $total
       | (if $total > 0 then ($hits * 100.0 / $total) else null end) as $hit_rate
-      | (reduce range(0; $rows|length) as $i ([];
-           ($rows[$i]) as $row |
-           if $row.type == "assistant" then
-             ([range(0; $i) | . as $j | $rows[$j] | select(.type == "user") | ts | select(. != null)]) as $uts
-             | ($row | ts) as $a_ts
-             | (if ($uts|length) > 0 then ($uts | last) else null end) as $u_ts
-             | if $u_ts != null and $a_ts != null and ($a_ts - $u_ts) > 0 and ($a_ts - $u_ts) < 86400
-               then . + [$a_ts - $u_ts]
+      # Single pass: each assistant row pairs with the most recent earlier user row (O(n)).
+      | (reduce $rows[] as $row ({u: null, s: 0, n: 0};
+           if $row.type == "user" then (($row | ts) as $t | if $t != null then .u = $t else . end)
+           elif $row.type == "assistant" then
+             ($row | ts) as $a_ts
+             | if .u != null and $a_ts != null and ($a_ts - .u) > 0 and ($a_ts - .u) < 86400
+               then .s += ($a_ts - .u) | .n += 1
                else . end
            else . end
-        )) as $deltas
-      | (if ($deltas|length) > 0 then ($deltas | add / length) else null end) as $avg_resp
+        )) as $lat
+      | (if $lat.n > 0 then ($lat.s / $lat.n) else null end) as $avg_resp
       | "\($hit_rate // "")\t\($avg_resp // "")"
     ' "$transcript_path" 2>/dev/null)
     hit_rate="${signals%%	*}"
