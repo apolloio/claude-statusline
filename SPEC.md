@@ -419,7 +419,7 @@ Shown when `CLAUDE_STATUSLINE_PERF_BADGE != "off"` and `transcript_path` is read
 
 #### 8.1.1 Cache hit rate (skipped when mode = `latency_only`)
 From transcript JSONL, sum across all entries:
-- `input_tokens` (from `.message.usage` or `.toolUseResult.usage`)
+- `input_tokens` (from `.message.usage` or `.toolUseResult.usage`; a `.message` or `.toolUseResult` that is not an object, such as a plain-text tool result, is skipped)
 - `cache_creation_input_tokens`
 - `cache_read_input_tokens`
 
