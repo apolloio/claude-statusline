@@ -6,6 +6,8 @@ load test_helper
   write_enterprise_cache 10000 100000
   local payload
   payload=$(make_json cwd=/tmp cost=1.00 session=cache-session)
+  # The render key includes the minute; keep both renders inside one minute.
+  while (( $(date +%s) % 60 > 50 )); do sleep 1; done
 
   CLAUDE_STATUSLINE_COST_LOADAVG=on run_statusline "$payload"
   [ "$status" -eq 0 ]
@@ -41,6 +43,27 @@ load test_helper
   [ "$status" -eq 0 ]
   assert_line2_contains "≈20%"
   assert_line2_not_contains "≈10%"
+}
+
+@test "render caches: enterprise render refreshes when the minute advances" {
+  write_enterprise_cache 10000 100000
+  local payload render stale_key new_key
+  payload=$(make_json cwd=/tmp cost=1.00 session=cache-session)
+  render="$CLAUDE_STATUSLINE_STATE_DIR/statusline-usage-render.cache"
+
+  CLAUDE_STATUSLINE_COST_LOADAVG=on run_statusline "$payload"
+  [ "$status" -eq 0 ]
+  # Rewrite only the minute bucket (last key field) to a past minute.
+  stale_key="$(sed -n '2p' "$render")"; stale_key="${stale_key%|*}|0"
+  awk -v k="$stale_key" 'NR==2{$0=k}{print}' "$render" > "$render.tmp" && mv "$render.tmp" "$render"
+
+  CLAUDE_STATUSLINE_COST_LOADAVG=on run_statusline "$payload"
+  [ "$status" -eq 0 ]
+  new_key="$(sed -n '2p' "$render")"
+  [ "$new_key" != "$stale_key" ]
+  local minute=$(( $(date +%s) / 60 ))
+  local diff=$(( minute - ${new_key##*|} ))
+  [ "$diff" -ge 0 ] && [ "$diff" -le 1 ]
 }
 
 @test "render caches: incomplete cache files are rebuilt safely" {

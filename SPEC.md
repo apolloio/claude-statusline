@@ -153,7 +153,7 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 #### 4.3.2 OAuth derived caches
 **Paths:** `~/.claude/statusline-usage-fields.cache` and `~/.claude/statusline-usage-render.cache`
 **Purpose:** the fields cache stores the seven parsed JSON values used by Pro/Max and Enterprise displays; the render cache stores the final Enterprise monthly segment and rolling allowance values. This avoids repeated `jq`, calendar, pace, and money-format calculations while the OAuth response is unchanged.
-**Invalidation:** both caches key the source by inode, high-resolution mtime, and size, so replacement and same-size rewrites are detected. The Enterprise render additionally keys all display-affecting configuration, auth/stale state, locale decimal separator, and local day. Invalid or incompatible data is ignored and replaced atomically; no user migration is required.
+**Invalidation:** both caches key the source by inode, high-resolution mtime, and size, so replacement and same-size rewrites are detected. The Enterprise render additionally keys all display-affecting configuration, auth/stale state, locale decimal separator, local day, and the current minute (`epoch / 60`), because workday pace depends on the time of day. Invalid or incompatible data is ignored and replaced atomically; no user migration is required.
 
 ### 4.4 OAuth fetch lock
 **Path:** `~/.claude/statusline-usage-fetch.lock`  

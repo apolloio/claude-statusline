@@ -1384,10 +1384,11 @@ _allow_15m="" _allow_1h="" _allow_1d=""
 _oauth_render_hit=0 _oauth_render_enterprise=0 _oauth_render_key=""
 
 # Enterprise rendering includes calendar, pace, runway, and monetary work. Cache
-# its final bytes until the OAuth source, local day, or display inputs change.
+# its final bytes until the OAuth source, display inputs, or minute change — pace
+# depends on the time of day, so the minute bucket bounds its staleness.
 if [ -z "$_fh_util" ] && [ "$_ex_enabled" = "true" ] && [ -n "$_ex_limit" ]; then
   _oauth_render_enterprise=1
-  _oauth_render_key="1|${cache_inode:-}|${cache_identity_mtime:-}|${cache_size:-}|$_auth_error|$_usage_cache_stale|$loadavg_mode|$sign_mode|$show_pace_ratio|$hours_per_day|$work_days_str|$holidays_raw|$DECIMAL_POINT|$_DAY_START"
+  _oauth_render_key="1|${cache_inode:-}|${cache_identity_mtime:-}|${cache_size:-}|$_auth_error|$_usage_cache_stale|$loadavg_mode|$sign_mode|$show_pace_ratio|$hours_per_day|$work_days_str|$holidays_raw|$DECIMAL_POINT|$_DAY_START|$((NOW / 60))"
   if [ -f "$USAGE_RENDER_FILE" ]; then
     {
       IFS= read -r _ur_version; IFS= read -r _ur_key; IFS= read -r _ur_monthly
