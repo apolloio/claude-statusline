@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Response-time dots work on real sessions:** Claude Code writes timestamps with fractional seconds, which the statusline could not read, so the response-time part of the performance dots never showed. These timestamps are now read correctly.
 - **Fast statusline on long sessions:** The performance dots no longer slow down as the conversation grows. On a 5,000-row transcript a refresh took about 23 seconds and now takes under a second. The dots show the same colors as before.
 - **Correct context size with auto-compact window:** Since Claude Code 2.1.336 the context percentage is relative to the auto-compact window (400k by default on 1M models), so the ctx segment showed wrong token counts such as `390k/1000k` instead of `155k/400k`. The segment now shows the real token count and an estimate of the auto-compact window, which agrees with `/context` for the usual window sizes.
 - **Faster statusline refreshes:** Each refresh starts fewer helper processes, and plan-usage data is parsed only when it changes. A typical refresh is about a third faster.

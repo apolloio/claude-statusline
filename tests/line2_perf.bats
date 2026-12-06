@@ -213,3 +213,23 @@ load test_helper
   [ $(( SECONDS - start )) -lt 10 ]
   assert_raw_line2_contains "${ANSI_DOT_GREEN}"
 }
+
+@test "perf: ISO timestamps with fractional seconds produce a latency signal" {
+  local t="$BATS_TEST_TMPDIR/t_iso_frac.jsonl"
+  printf '%s\n' \
+    '{"type":"user","timestamp":"2026-12-01T10:00:00.123Z"}' \
+    '{"type":"assistant","timestamp":"2026-12-01T10:00:05.456Z"}' \
+    '{"type":"user","timestamp":"2026-12-01T10:01:00.000+00:00"}' \
+    '{"type":"assistant","timestamp":"2026-12-01T10:01:03.999-00:00"}' > "$t"
+  CLAUDE_STATUSLINE_PERF_BADGE=latency_only run_statusline "$(make_json transcript="$t")"
+  assert_raw_line2_contains "${ANSI_DOT_GREEN}"
+}
+
+@test "perf: unparseable ISO timestamp is skipped, not fatal" {
+  local t="$BATS_TEST_TMPDIR/t_iso_bad.jsonl"
+  printf '%s\n' \
+    '{"type":"user","timestamp":"2026-99-99T10:00:00Z","message":{"usage":{"input_tokens":1,"cache_read_input_tokens":99}}}' \
+    '{"type":"assistant","timestamp":"2026-12-01T10:00:05Z"}' > "$t"
+  CLAUDE_STATUSLINE_PERF_BADGE=cache_only run_statusline "$(make_json transcript="$t")"
+  assert_raw_line2_contains "${ANSI_DOT_GREEN}"
+}
