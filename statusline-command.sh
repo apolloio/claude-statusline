@@ -66,7 +66,9 @@ _instance_key() {
   fi
   local pid=$PPID ppid hop l1 l2 l3 l4 l5 comm key fallback="" stamp ch digits i
   for hop in 1 2 3 4; do
+    ppid="" l1=""
     read -r ppid l1 l2 l3 l4 l5 comm < <(ps -o ppid=,lstart=,comm= -p "$pid" 2>/dev/null)
+    [ -z "$ppid$l1" ] && break
     [ -z "$pid" ] || [ "$pid" = "0" ] && break
     stamp="$l1$l2$l3$l4$l5"; digits=""
     for ((i=0; i<${#stamp}; i++)); do ch=${stamp:i:1}; case "$ch" in [0-9]) digits+="$ch" ;; esac; done
@@ -170,9 +172,9 @@ _fsize() {
 # this together so cache keys need only one metadata snapshot and one stat.
 _file_identity() {
   if [ "$_STAT_GNU" = 1 ]; then
-    stat -c '%i|%y|%s|%Y' "$1" 2>/dev/null || printf '0|0|0|0\n'
+    stat -L -c '%i|%y|%s|%Y' "$1" 2>/dev/null || printf '0|0|0|0\n'
   else
-    stat -f '%i|%Fm|%z|%m' "$1" 2>/dev/null || printf '0|0|0|0\n'
+    stat -L -f '%i|%Fm|%z|%m' "$1" 2>/dev/null || printf '0|0|0|0\n'
   fi
 }
 
@@ -180,35 +182,34 @@ _file_identity() {
 _env_opt() {
   local _var="$1" _def="$2"; shift 2
   local val="${!_var:-$_def}" v
+  while [[ "$val" == *$'\n' ]]; do val=${val%$'\n'}; done
   _ENV_OPT_RESULT="$_def"
   shopt -s nocasematch
   for v in "$@"; do [[ "$val" == "$v" ]] && { _ENV_OPT_RESULT="$v"; break; }; done
   shopt -u nocasematch
 }
 
-# _fmt_money value [decimals=2] — locale-aware monetary format via integer math.
-# Always emits $DECIMAL_POINT as separator; never calls locale-sensitive printf.
-_fmt_money() {
-  local v=$1 d=${2:-2}
-  awk -v x="$v" -v d="$d" -v dp="$DECIMAL_POINT" 'BEGIN{
-    mult = 1; for (i=0;i<d;i++) mult *= 10
+# Shared awk money(x, d): locale-aware monetary format via integer math (needs -v dp=).
+# Always emits dp as separator; never calls locale-sensitive printf.
+_AWK_MONEY='
+  function money(x, d,   mult, c, sign, i) {
+    mult = 1; for (i = 0; i < d; i++) mult *= 10
     c = int(x*mult + (x>=0 ? 0.5 : -0.5))
-    sign=""; if (c<0) { sign="-"; c=-c }
-    if (d==0) { printf "%s%d", sign, c }
-    else      { fmt = "%s%d%s%0" d "d"; printf fmt, sign, int(c/mult), dp, c%mult }
+    sign = ""; if (c < 0) { sign = "-"; c = -c }
+    if (d == 0) return sprintf("%s%d", sign, c)
+    return sprintf("%s%d%s%0" d "d", sign, int(c/mult), dp, c%mult)
   }'
+
+# _fmt_money value [decimals=2]
+_fmt_money() {
+  awk -v x="$1" -v d="${2:-2}" -v dp="$DECIMAL_POINT" "$_AWK_MONEY"'
+    BEGIN { printf "%s", money(x, d) }'
 }
 
+# _fmt_money_pair a b — two 2-decimal values, one per line, in one awk call
 _fmt_money_pair() {
-  awk -v a="$1" -v b="$2" -v dp="$DECIMAL_POINT" 'BEGIN {
-    printf "%s\n%s\n", money(a), money(b)
-  }
-  # Same rounding and sign handling as _fmt_money.
-  function money(x, c, sign) {
-    c = int(x*100 + (x>=0 ? 0.5 : -0.5))
-    sign = ""; if (c < 0) { sign = "-"; c = -c }
-    return sprintf("%s%d%s%02d", sign, int(c/100), dp, c%100)
-  }'
+  awk -v a="$1" -v b="$2" -v dp="$DECIMAL_POINT" "$_AWK_MONEY"'
+    BEGIN { printf "%s\n%s\n", money(a, 2), money(b, 2) }'
 }
 
 # _fmt_cents cents [decimals=2] — convert integer cents to USD string, locale-aware decimal point
@@ -611,14 +612,7 @@ _roll_slot() {
   # One awk for all slot values; same rounding as _fmt_money, and "remaining"
   # keeps awk's %.6g print step that the original two-call pipeline had.
   { IFS= read -r allow_fmt; IFS= read -r spent_fmt; IFS= read -r remaining; IFS= read -r spent_pos; } < <(
-    awk -v a="$allowance" -v s="$spent" -v dp="$DECIMAL_POINT" '
-      function money(x, d,   mult, c, sign, i) {
-        mult = 1; for (i = 0; i < d; i++) mult *= 10
-        c = int(x*mult + (x>=0 ? 0.5 : -0.5))
-        sign = ""; if (c < 0) { sign = "-"; c = -c }
-        if (d == 0) return sprintf("%s%d", sign, c)
-        return sprintf("%s%d%s%02d", sign, int(c/mult), dp, c%mult)
-      }
+    awk -v a="$allowance" -v s="$spent" -v dp="$DECIMAL_POINT" "$_AWK_MONEY"'
       BEGIN {
         r = a - s; r = (r > 0 ? r : 0)
         if (r != int(r)) r = sprintf("%.6g", r) + 0

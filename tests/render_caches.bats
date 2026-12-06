@@ -54,3 +54,18 @@ load test_helper
   assert_line2_contains "≈10%"
   [ "$(tail -n 1 "$fields")" = complete ]
 }
+
+@test "render caches: symlinked OAuth cache follows its target" {
+  local target="$BATS_TEST_TMPDIR/usage-target.json" payload
+  payload=$(make_json cwd=/tmp cost=1.00 session=cache-session)
+  printf '{"extra_usage":{"is_enabled":true,"used_credits":10000,"monthly_limit":100000}}\n' > "$target"
+  mkdir -p "$CLAUDE_STATUSLINE_STATE_DIR"
+  ln -sf "$target" "$CLAUDE_STATUSLINE_STATE_DIR/statusline-usage-cache.json"
+
+  CLAUDE_STATUSLINE_COST_LOADAVG=on run_statusline "$payload"
+  assert_line2_contains "≈10%"
+  sleep 0.01
+  printf '{"extra_usage":{"is_enabled":true,"used_credits":20000,"monthly_limit":100000}}\n' > "$target"
+  CLAUDE_STATUSLINE_COST_LOADAVG=on run_statusline "$payload"
+  assert_line2_contains "≈20%"
+}

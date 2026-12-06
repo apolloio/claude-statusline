@@ -10,6 +10,8 @@ export CLAUDE_STATUSLINE_STATE_DIR="$state"
 export CLAUDE_STATUSLINE_INSTANCE_ID=benchmark
 export COLUMNS=200
 fixture="$root/examples/input.json"
+# A fresh, empty usage cache stops the render from starting a real OAuth fetch.
+printf '{}\n' > "$state/statusline-usage-cache.json"
 
 render() { bash "$script" < "$1" >/dev/null; }
 clock_ms() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time * 1000'; }
