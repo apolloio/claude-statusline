@@ -562,3 +562,15 @@ EOF
   [ -s "$log" ]
   grep -q "canary-sess" "$log"
 }
+
+@test "stat: GNU stat first in PATH on a BSD system still reads file metadata" {
+  local gnu; gnu=$(command -v gstat || true)
+  [ -n "$gnu" ] || skip "no GNU stat (gstat) installed"
+  mkdir -p "$BATS_TEST_TMPDIR/gnubin" && ln -s "$gnu" "$BATS_TEST_TMPDIR/gnubin/stat"
+  write_enterprise_cache 10000 100000
+  PATH="$BATS_TEST_TMPDIR/gnubin:$PATH" run_statusline "$(make_json cwd=/tmp cost=1.00)"
+  [ "$status" -eq 0 ]
+  assert_line2_contains "≈10%"
+  assert_line2_not_contains "⚠️"
+  [ "$(sed -n '2p' "$CLAUDE_STATUSLINE_STATE_DIR/statusline-usage-fields.cache")" -gt 0 ]
+}

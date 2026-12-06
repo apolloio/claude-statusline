@@ -153,28 +153,32 @@ workspace_hash() {
   printf '%s' "$h"
 }
 
-# _mtime(path) — file mtime epoch (GNU stat first: -f on Linux means filesystem stat and exits 0
-# with garbage output, so GNU -c %Y must come before BSD -f %m)
+# Detect stat syntax by capability, not $OSTYPE: macOS users often have GNU coreutils
+# first in PATH, and BSD `stat -f` on GNU means "filesystem" (garbage output, exit 0).
+_STAT_GNU=0
+stat -c %Y / >/dev/null 2>&1 && _STAT_GNU=1
+
+# _mtime(path) — file mtime epoch
 _mtime() {
-  if [[ "$OSTYPE" == darwin* || "$OSTYPE" == *bsd* ]]; then stat -f %m "$1" 2>/dev/null || echo 0
-  else stat -c %Y "$1" 2>/dev/null || echo 0
+  if [ "$_STAT_GNU" = 1 ]; then stat -c %Y "$1" 2>/dev/null || echo 0
+  else stat -f %m "$1" 2>/dev/null || echo 0
   fi
 }
 
-# _fsize(path) — file size in bytes (GNU -c %s first, BSD -f %z fallback)
+# _fsize(path) — file size in bytes
 _fsize() {
-  if [[ "$OSTYPE" == darwin* || "$OSTYPE" == *bsd* ]]; then stat -f %z "$1" 2>/dev/null || echo 0
-  else stat -c %s "$1" 2>/dev/null || echo 0
+  if [ "$_STAT_GNU" = 1 ]; then stat -c %s "$1" 2>/dev/null || echo 0
+  else stat -f %z "$1" 2>/dev/null || echo 0
   fi
 }
 
 # _file_identity path → inode|high-resolution-mtime|size|epoch-mtime. Keep
 # this together so cache keys need only one metadata snapshot and one stat.
 _file_identity() {
-  if [[ "$OSTYPE" == darwin* || "$OSTYPE" == *bsd* ]]; then
-    stat -f '%i|%Fm|%z|%m' "$1" 2>/dev/null || printf '0|0|0|0\n'
-  else
+  if [ "$_STAT_GNU" = 1 ]; then
     stat -c '%i|%y|%s|%Y' "$1" 2>/dev/null || printf '0|0|0|0\n'
+  else
+    stat -f '%i|%Fm|%z|%m' "$1" 2>/dev/null || printf '0|0|0|0\n'
   fi
 }
 
@@ -182,9 +186,10 @@ _file_identity() {
 _env_opt() {
   local _var="$1" _def="$2"; shift 2
   local val="${!_var:-$_def}" v
-  shopt -s nocasematch
-  for v in "$@"; do [[ "$val" == "$v" ]] && { _ENV_OPT_RESULT="$v"; return; }; done
   _ENV_OPT_RESULT="$_def"
+  shopt -s nocasematch
+  for v in "$@"; do [[ "$val" == "$v" ]] && { _ENV_OPT_RESULT="$v"; break; }; done
+  shopt -u nocasematch
 }
 
 # _fmt_money value [decimals=2] — locale-aware monetary format via integer math.
@@ -777,7 +782,11 @@ _branch_budget=$(( _combined_budget * 55 / 100 ))
 _branch_disp=""
 if [ -n "$cwd" ]; then
   _branch_raw=$(git -C "$cwd" --no-optional-locks rev-parse --abbrev-ref HEAD 2>/dev/null)
-  [ "$_branch_raw" = HEAD ] && _branch_raw=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
+  # "HEAD" means no commits yet (symbolic-ref still names the branch) or detached HEAD.
+  if [ "$_branch_raw" = HEAD ]; then
+    _branch_raw=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null) ||
+      _branch_raw=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
+  fi
   if [ -n "$_branch_raw" ]; then _shorten_path "$_branch_raw" "$_branch_budget"; _branch_disp=$_FORMAT_RESULT; fi
 fi
 
