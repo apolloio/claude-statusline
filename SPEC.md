@@ -150,10 +150,10 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 **TTL:** `CACHE_TTL = 300 s`. Refresh triggered in background when `cache_age ≥ CACHE_TTL`.  
 **Stale threshold:** `cache_age ≥ 3 × CACHE_TTL` (≥15 min). Whether stale styling (⚠️, STRIKETHROUGH) is shown depends on the lock-age window — see §4.4.
 
-#### 4.3.2 OAuth derived caches
-**Paths:** `~/.claude/statusline-usage-fields.cache` and `~/.claude/statusline-usage-render.cache`
-**Purpose:** the fields cache stores the seven parsed JSON values used by Pro/Max and Enterprise displays; the render cache stores the final Enterprise monthly segment and rolling allowance values. This avoids repeated `jq`, calendar, pace, and money-format calculations while the OAuth response is unchanged.
-**Invalidation:** both caches key the source by inode, high-resolution mtime, and size, so replacement and same-size rewrites are detected. The Enterprise render additionally keys all display-affecting configuration, auth/stale state, locale decimal separator, local day, and the current minute (`epoch / 60`), because workday pace depends on the time of day. Invalid or incompatible data is ignored and replaced atomically; no user migration is required.
+#### 4.3.2 OAuth fields cache
+**Path:** `~/.claude/statusline-usage-fields.cache`
+**Purpose:** stores the seven parsed JSON values used by Pro/Max and Enterprise displays, so renders skip the `jq` parse while the OAuth response is unchanged.
+**Invalidation:** keyed by the source file's inode, high-resolution mtime, and size, so replacement and same-size rewrites are detected. Invalid or incompatible data is ignored and replaced atomically; no user migration is required.
 
 ### 4.4 OAuth fetch lock
 **Path:** `~/.claude/statusline-usage-fetch.lock`  

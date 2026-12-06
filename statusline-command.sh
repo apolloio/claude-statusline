@@ -82,7 +82,6 @@ CARRY_FILE="$_CLAUDE_DIR/statusline-instance-carry.${_INSTANCE_KEY_RESULT}.cache
 LOCK_DIR="$_CLAUDE_DIR/statusline-log.lock"
 USAGE_CACHE_FILE="$_CLAUDE_DIR/statusline-usage-cache.json"
 USAGE_FIELDS_FILE="$_CLAUDE_DIR/statusline-usage-fields.cache"
-USAGE_RENDER_FILE="$_CLAUDE_DIR/statusline-usage-render.cache"
 USAGE_FETCH_LOCK="$_CLAUDE_DIR/statusline-usage-fetch.lock"
 RUNWAY_CACHE_FILE="$_CLAUDE_DIR/statusline-runway-allowances.cache"
 AUTH_ERROR_FILE="$_CLAUDE_DIR/statusline-usage-fetch.error"
@@ -1385,29 +1384,8 @@ fi
 
 # ── Enterprise monthly display (§8.4) ─────────────────────────────────────────
 _allow_15m="" _allow_1h="" _allow_1d=""
-_oauth_render_hit=0 _oauth_render_enterprise=0 _oauth_render_key=""
 
-# Enterprise rendering includes calendar, pace, runway, and monetary work. Cache
-# its final bytes until the OAuth source, display inputs, or minute change — pace
-# depends on the time of day, so the minute bucket bounds its staleness.
 if [ -z "$_fh_util" ] && [ "$_ex_enabled" = "true" ] && [ -n "$_ex_limit" ]; then
-  _oauth_render_enterprise=1
-  _oauth_render_key="1|${cache_inode:-}|${cache_identity_mtime:-}|${cache_size:-}|$_auth_error|$_usage_cache_stale|$loadavg_mode|$sign_mode|$show_pace_ratio|$hours_per_day|$work_days_str|$holidays_raw|$DECIMAL_POINT|$_DAY_START|$((NOW / 60))"
-  if [ -f "$USAGE_RENDER_FILE" ]; then
-    {
-      IFS= read -r _ur_version; IFS= read -r _ur_key; IFS= read -r _ur_monthly
-      IFS= read -r _ur_15m; IFS= read -r _ur_1h; IFS= read -r _ur_1d
-      IFS= read -r _ur_complete
-    } < "$USAGE_RENDER_FILE"
-    if [ "$_ur_version" = 2 ] && [ "$_ur_complete" = complete ] && [ -n "$_ur_monthly" ] && [ "$_ur_key" = "$_oauth_render_key" ]; then
-      monthly_seg=$_ur_monthly
-      _allow_15m=$_ur_15m _allow_1h=$_ur_1h _allow_1d=$_ur_1d
-      _oauth_render_hit=1
-    fi
-  fi
-fi
-
-if [ "$_oauth_render_enterprise" = 1 ] && [ "$_oauth_render_hit" = 0 ]; then
   _ex_used_v="${_ex_used:-0}"
   _ex_limit_v="${_ex_limit:-1}"
 
@@ -1557,13 +1535,6 @@ if [ "$_oauth_render_enterprise" = 1 ] && [ "$_oauth_render_hit" = 0 ]; then
 fi
 
 # ── Line 2 assembly (§10) ──────────────────────────────────────────────────────
-if [ "$_oauth_render_enterprise" = 1 ] && [ "$_oauth_render_hit" = 0 ]; then
-  _ur_tmp="$USAGE_RENDER_FILE.$_TMP_TAG.tmp"
-  printf '2\n%s\n%s\n%s\n%s\n%s\ncomplete\n' \
-    "$_oauth_render_key" "$monthly_seg" "$_allow_15m" "$_allow_1h" "$_allow_1d" \
-    > "$_ur_tmp" && mv "$_ur_tmp" "$USAGE_RENDER_FILE"
-fi
-
 # §10 item 1: leading ZWSP + two spaces
 line2="${SPACE}  "
 
