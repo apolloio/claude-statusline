@@ -987,7 +987,8 @@ if [ "$perf_mode" != "off" ]; then
   if [ -n "$transcript_path" ] && [ -f "$transcript_path" ] && [ -r "$transcript_path" ]; then
     # Levels are computed in jq (same thresholds as §8.1) to avoid two extra awk forks.
     read -r cache_level latency_level < <(jq -rs '
-      def usage: (.message.usage // .toolUseResult.usage // null);
+      # objects: toolUseResult (and message) can be plain strings; indexing them aborts jq.
+      def usage: ((.message | objects | .usage) // (.toolUseResult | objects | .usage) // null);
       def ts:
         .timestamp as $t |
         if   ($t | type) == "number" then (if $t > 1e12 then $t/1000 else $t end)
