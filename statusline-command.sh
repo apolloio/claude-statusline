@@ -34,11 +34,6 @@ BUDGET_WARN_LO=0.925      # green/yellow threshold (within 7.5%)
 BUDGET_WARN_HI=1.075      # yellow/red threshold (over 7.5%)
 LOG_PRUNE_SIZE_MAX=262144  # ~256 KB; prune only when file exceeds this (§4.1)
 COST_EQ_THRESHOLD=0.01    # ±$0.01 treated as equal (§8.6)
-# Scaled to the 6dp integer form _cost_same compares (matches cost_6f's %.6f formatting).
-# Uses awk, not bash's builtin printf, because bash's %f is locale-aware (e.g. pl_PL
-# renders "0,010000") while awk always emits "." — same reason cost_6f uses awk below.
-_cost_eq_threshold_6f=$(awk -v t="$COST_EQ_THRESHOLD" 'BEGIN{printf "%.6f", t}')
-COST_EQ_THRESHOLD_U=$((10#${_cost_eq_threshold_6f/./}))
 
 SPACE=$'\xe2\x80\x8b'   # U+200B zero-width space — leads line 2
 BRANCH_ICON='⎇'         # U+2387
@@ -209,27 +204,12 @@ _fmt_money_pair() {
   awk -v a="$1" -v b="$2" -v dp="$DECIMAL_POINT" 'BEGIN {
     printf "%s\n%s\n", money(a), money(b)
   }
-  function money(x, c) {
-    c=int(x*100+0.5)
-    return sprintf("%d%s%02d", int(c/100), dp, c%100)
+  # Same rounding and sign handling as _fmt_money.
+  function money(x, c, sign) {
+    c = int(x*100 + (x>=0 ? 0.5 : -0.5))
+    sign = ""; if (c < 0) { sign = "-"; c = -c }
+    return sprintf("%s%d%s%02d", sign, int(c/100), dp, c%100)
   }'
-}
-
-# Fast formatter for non-negative, normalized rolling-window values.
-_fmt_fixed_money() {
-  local value=${1/,/.} decimals=${2:-2} whole frac round n
-  whole=${value%%.*}; frac=${value#*.}
-  [ "$frac" = "$value" ] && frac=""
-  frac="${frac}000000"
-  if [ "$decimals" = 0 ]; then
-    n=$((10#${whole:-0})); [ "${frac:0:1}" -ge 5 ] && n=$((n+1))
-    _MONEY_RESULT=$n
-  else
-    n=$((10#${frac:0:2})); [ "${frac:2:1}" -ge 5 ] && n=$((n+1))
-    if [ "$n" -ge 100 ]; then whole=$((10#${whole:-0}+1)); n=0; fi
-    printf -v round '%02d' "$n"
-    _MONEY_RESULT="${whole:-0}${DECIMAL_POINT}${round}"
-  fi
 }
 
 # _fmt_cents cents [decimals=2] — convert integer cents to USD string, locale-aware decimal point
@@ -244,9 +224,8 @@ _fmt_cents() {
 
 # _cost_same(a, b) — exit 0 when |a-b| <= COST_EQ_THRESHOLD (§8.6 equality test)
 _cost_same() {
-  local a=${1/./} b=${2/./} d
-  a=$((10#$a)); b=$((10#$b)); d=$(( a - b )); (( d < 0 )) && d=$(( -d ))
-  [ "$d" -le "$COST_EQ_THRESHOLD_U" ]
+  awk -v a="$1" -v b="$2" -v thr="$COST_EQ_THRESHOLD" \
+    'BEGIN { d = a - b; if (d < 0) d = -d; exit (d <= thr ? 0 : 1) }'
 }
 
 # _mid_ellipsis(str, target_len) — middle-ellipsis, tail-weighted 40/60 split
@@ -629,23 +608,37 @@ calc_spent_all() {
 _roll_slot() {
   local label="$1" spent="$2" nodata="$3"
   local smode="${4:-neutral}" allowance="${5:-}" bcolor="${6:-}"
-  local allow_sfx=""
+  local allow_sfx="" allow_fmt spent_fmt remaining spent_pos
+  # One awk for all slot values; same rounding as _fmt_money, and "remaining"
+  # keeps awk's %.6g print step that the original two-call pipeline had.
+  { IFS= read -r allow_fmt; IFS= read -r spent_fmt; IFS= read -r remaining; IFS= read -r spent_pos; } < <(
+    awk -v a="$allowance" -v s="$spent" -v dp="$DECIMAL_POINT" '
+      function money(x, d,   mult, c, sign, i) {
+        mult = 1; for (i = 0; i < d; i++) mult *= 10
+        c = int(x*mult + (x>=0 ? 0.5 : -0.5))
+        sign = ""; if (c < 0) { sign = "-"; c = -c }
+        if (d == 0) return sprintf("%s%d", sign, c)
+        return sprintf("%s%d%s%02d", sign, int(c/mult), dp, c%mult)
+      }
+      BEGIN {
+        r = a - s; r = (r > 0 ? r : 0)
+        if (r != int(r)) r = sprintf("%.6g", r) + 0
+        print (a == "" ? "" : money(a, 0))
+        print money(s, 2)
+        print (a == "" ? "" : money(r, 2))
+        print (s+0 > 0 ? 1 : 0)
+      }')
   if [ -n "$allowance" ]; then
-    _fmt_fixed_money "$allowance" 0
-    allow_sfx="/${DIM}\$${_MONEY_RESULT}${RESET}"
+    allow_sfx="/${DIM}\$${allow_fmt}${RESET}"
   fi
   if [ "$nodata" = "1" ]; then
     _ROLL_SLOT_RESULT="${label}:${DIM}—${RESET}${allow_sfx}"
     return
   fi
-  local remaining=""
-  [ -n "$allowance" ] && remaining=$(_fmt_money \
-    "$(awk -v a="$allowance" -v s="$spent" 'BEGIN{ r=a-s; print (r>0?r:0) }')")
-  local out="${label}:" spent_fmt
-  _fmt_fixed_money "$spent"; spent_fmt=$_MONEY_RESULT
+  local out="${label}:"
   case "$smode" in
     used_minus)
-      if [ "$spent" != 0 ] && [ "$spent" != 0.000000 ]; then
+      if [ "$spent_pos" = 1 ]; then
         out+="${bcolor}-\$${spent_fmt}${RESET}"
       else
         out+="\$${spent_fmt}"
@@ -701,13 +694,14 @@ case "$_BRANCH_MAXLEN_raw" in (*[!0-9]*|'') _BRANCH_MAXLEN=$_DEFAULT_BRANCH_MAXL
 #      flag is required — `stty size < /dev/$tty` returns ENOTTY under Claude Code ≥ 2.1.139.
 #   5. _TERM_W_FALLBACK — wide value so undetected width does not cause false compression.
 _term_width_from_ancestor_pty() {
-  local pid=$$ ppid
+  # Start at the parent: ancestors 1..8 are checked, never this process itself.
+  local pid=$PPID ppid
   local tty w _rows _depth
   for _depth in 1 2 3 4 5 6 7 8; do
-    read -r ppid tty < <(ps -o ppid=,tty= -p "$pid" 2>/dev/null)
-    pid=$ppid
     [ -z "$pid" ] || [ "$pid" = "0" ] || [ "$pid" = "1" ] && return 1
-    [ -z "$tty" ] || [ "$tty" = "??" ] || [ "$tty" = "?" ] && continue
+    ppid="" tty=""
+    read -r ppid tty < <(ps -o ppid=,tty= -p "$pid" 2>/dev/null)
+    if [ -z "$tty" ] || [ "$tty" = "??" ] || [ "$tty" = "?" ]; then pid=$ppid; continue; fi
     # Try macOS BSD stty (-f), then Linux GNU stty (-F), then redirect fallback
     read -r _rows w < <(stty -f "/dev/$tty" size 2>/dev/null) \
       || read -r _rows w < <(stty -F "/dev/$tty" size 2>/dev/null) \
@@ -715,6 +709,7 @@ _term_width_from_ancestor_pty() {
     if [ -n "$w" ] && [ "$w" -gt 0 ] 2>/dev/null; then
       printf '%s' "$w"; return 0
     fi
+    pid=$ppid
   done
   return 1
 }
@@ -960,7 +955,7 @@ else
   if [ -n "$CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" ] && \
      [ "$CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" -ge 1 ] 2>/dev/null && \
      [ "$CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" -le 100 ] 2>/dev/null; then
-    warn_at=$(( E * warn_pct / 100 ))
+    warn_at=$(awk -v e="$E" -v w="$warn_pct" 'BEGIN { printf "%d", int(e*w/100) }')
   else
     warn_at=$warn_pct
   fi
