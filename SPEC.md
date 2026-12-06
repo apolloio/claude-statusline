@@ -110,7 +110,7 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 **Format:** one row per line: `<epoch_seconds> <session_id> <cost_usd> <workspace_hash>`  
 - `workspace_hash` = SHA-256 of `cwd` (fallback: `cksum` digest; fallback: `"empty"`).  
 **Purpose:** Time series for rolling 💸 spend windows (15m, 1h, 1d).  
-**Write:** appended unconditionally on every invocation with `NOW session_id cost workspace_hash`. The workspace hash is reused from the instance carry file (§4.3) while `cwd` is unchanged.  
+**Write:** appended unconditionally on every invocation with `NOW session_id cost workspace_hash`. The workspace hash is reused from the instance carry file (§4.3) while `cwd` is unchanged.
 **Prune:** size-gated — run only when `file_size > LOG_PRUNE_SIZE_MAX` (≈256 KB). When triggered, keep:
 - All rows within the last 36 h.
 - One anchor per `session_id`: the single most-recent row older than 36 h for each unique `session_id`. Anchors let the window algorithm detect spend that started before the 36 h horizon without bloating the file.
@@ -131,9 +131,9 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 
 ### 4.3 Instance carry cache
 **Path:** `~/.claude/statusline-instance-carry.<instance_key>.cache`  
-**Format:** 5 lines: `session_id`, `last_cost` (float), `carry` (float), `last_cwd`, `workspace_hash` (of `last_cwd`). Older three-line files are read as-is; lines 4–5 are added on the next write.  
+**Format:** 5 lines: `session_id`, `last_cost` (float), `carry` (float), `last_cwd`, `workspace_hash` (of `last_cwd`). Older three-line files are read as-is; lines 4–5 are added on the next write.
 **Purpose:** ∑ⁱ (total cost across all `/clear` resets in this process) — Claude Code resets `cost.total_cost_usd` to 0 at each `/clear` while generating a new `session_id`, so this file carries the pre-/clear accumulated cost forward.  
-**Write:** every invocation (overwrite, no lock — the file is scoped to one instance). The rewrite also keeps the mtime fresh, which the stale-file reap below uses as the liveness signal.  
+**Write:** every invocation (overwrite, no lock — the file is scoped to one instance). The rewrite also keeps the mtime fresh, which the stale-file reap below uses as the liveness signal.
 **Detection:** session change (`session_id` differs from stored) OR cost decrease (`cost < last_cost - 0.001`) triggers accumulation: `carry += last_cost`. Otherwise `carry` is unchanged and `last_cost` is updated to current cost.  
 **Instance cost formula:** `instance_cost = carry + session_cost`.
 

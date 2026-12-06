@@ -33,6 +33,7 @@ measure 'enterprise render' "$fixture" 10
 git_dir="$state/git-workspace"
 mkdir -p "$git_dir"
 git -C "$git_dir" init --quiet
+git -C "$git_dir" -c user.name=bench -c user.email=bench@example.invalid commit --quiet --allow-empty -m init
 jq --arg d "$git_dir" '.workspace.current_dir=$d' "$fixture" > "$state/git-input.json"
 measure 'git workspace render' "$state/git-input.json" 10
 
@@ -46,7 +47,4 @@ for ((i=0; i<5000; i++)); do
   fi
 done > "$transcript"
 jq --arg t "$transcript" '.transcript_path=$t' "$fixture" > "$state/input.json"
-measure '5k transcript cold' "$state/input.json" 1
-measure '5k transcript warm' "$state/input.json"
-printf '{"type":"user","timestamp":%d,"message":{"usage":{"input_tokens":1}}}\n' "$((now+5001))" >> "$transcript"
-measure '5k one-row append' "$state/input.json" 10
+measure '5k-row transcript render' "$state/input.json" 10
