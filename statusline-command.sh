@@ -1268,6 +1268,11 @@ if [ -f "$USAGE_FETCH_LOCK" ] && [ "$_lock_age" -ge "$LOCK_LEAK_TIMEOUT" ]; then
   _lock_age=999999
 fi
 
+# Auth error flag — read before the fetch spawn so a fast-failing fetcher
+# cannot flip this render's state (same rule as Phase 3).
+_auth_error=0
+[ -f "$AUTH_ERROR_FILE" ] && _auth_error=1
+
 # Phase 5 — fetch trigger (rate-limited by FETCH_RETRY_COOLDOWN)
 _need_refresh=0
 if [ "$cache_age" -ge "$CACHE_TTL" ]; then
@@ -1315,10 +1320,6 @@ if [ -f "$USAGE_CACHE_FILE" ]; then
     printf '2\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\ncomplete\n' "$cache_inode" "$cache_identity_mtime" "$cache_size" "$_fh_util" "$_sd_util" "$_fh_resets" "$_sd_resets" "$_ex_enabled" "$_ex_used" "$_ex_limit" > "$_uf_tmp" && mv "$_uf_tmp" "$USAGE_FIELDS_FILE"
   fi
 fi
-
-# Auth error flag — computed once, used in multiple sections below
-_auth_error=0
-[ -f "$AUTH_ERROR_FILE" ] && _auth_error=1
 
 # _plan_slot label int color resets — renders one Pro/Max utilization slot
 _plan_slot() {
