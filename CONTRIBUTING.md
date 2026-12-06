@@ -38,8 +38,12 @@ Before submitting a pull request, run:
 ```bash
 bash -n statusline-command.sh install.sh
 bats tests/
+scripts/benchmark.sh
 git diff --check
 ```
+
+The benchmark is advisory, not a CI gate. Absolute times vary a lot between
+machines, so compare against `main` on the same machine.
 
 Describe the user-visible outcome and any compatibility or security impact in
 the pull request. Keep each pull request focused enough to review and revert

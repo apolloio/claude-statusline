@@ -28,19 +28,26 @@ GIT_STAGED_COLOR="$GREEN"        # +N staged marker (§7.3.1)
 GIT_UNTRACKED_COLOR="$DIM"       # ?N untracked marker (§7.3.1)
 
 # ── Named thresholds ───────────────────────────────────────────────────────────
-COST_EQ_THRESHOLD=0.01    # ±$0.01 treated as equal (§8.6)
 LOG_PRUNE_WINDOW=129600   # 36 hours in seconds
 BASELINE_TTL=2592000      # 30 days in seconds
 BUDGET_WARN_LO=0.925      # green/yellow threshold (within 7.5%)
 BUDGET_WARN_HI=1.075      # yellow/red threshold (over 7.5%)
 LOG_PRUNE_SIZE_MAX=262144  # ~256 KB; prune only when file exceeds this (§4.1)
+COST_EQ_THRESHOLD=0.01    # ±$0.01 treated as equal (§8.6)
 
 SPACE=$'\xe2\x80\x8b'   # U+200B zero-width space — leads line 2
 BRANCH_ICON='⎇'         # U+2387
 
-# Detect user's decimal separator once; used by _fmt_money for locale-consistent output.
-DECIMAL_POINT=$(locale -k LC_NUMERIC 2>/dev/null \
-                | awk -F'"' '/^decimal_point=/{print $2; exit}')
+# Detect the user's decimal separator with one locale process.
+DECIMAL_POINT=.
+while IFS= read -r _locale_line; do
+  case "$_locale_line" in
+    decimal_point=*)
+      DECIMAL_POINT=${_locale_line#*=}
+      DECIMAL_POINT=${DECIMAL_POINT#\"}; DECIMAL_POINT=${DECIMAL_POINT%\"}
+      break ;;
+  esac
+done < <(locale -k LC_NUMERIC 2>/dev/null)
 : "${DECIMAL_POINT:=.}"
 
 # ── State file paths (§4) ──────────────────────────────────────────────────────
@@ -54,23 +61,29 @@ BASELINE_FILE="$_CLAUDE_DIR/statusline-session-baselines.tsv"
 # time guards against a recycled pid reattaching to a dead instance's file.
 _instance_key() {
   if [ -n "$CLAUDE_STATUSLINE_INSTANCE_ID" ]; then
-    printf '%s' "$CLAUDE_STATUSLINE_INSTANCE_ID"
+    _INSTANCE_KEY_RESULT="$CLAUDE_STATUSLINE_INSTANCE_ID"
     return
   fi
-  local pid=$$ hop l1 l2 l3 l4 l5 comm key fallback=""
+  local pid=$PPID ppid hop l1 l2 l3 l4 l5 comm key fallback="" stamp ch digits i
   for hop in 1 2 3 4; do
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    ppid="" l1=""
+    read -r ppid l1 l2 l3 l4 l5 comm < <(ps -o ppid=,lstart=,comm= -p "$pid" 2>/dev/null)
+    [ -z "$ppid$l1" ] && break
     [ -z "$pid" ] || [ "$pid" = "0" ] && break
-    read -r l1 l2 l3 l4 l5 comm < <(ps -o lstart=,comm= -p "$pid" 2>/dev/null)
-    key="${pid}-$(printf '%s' "$l1$l2$l3$l4$l5" | tr -cd '0-9')"
+    stamp="$l1$l2$l3$l4$l5"; digits=""
+    for ((i=0; i<${#stamp}; i++)); do ch=${stamp:i:1}; case "$ch" in [0-9]) digits+="$ch" ;; esac; done
+    key="${pid}-${digits}"
     [ "$hop" = "1" ] && fallback="$key"
-    [ "${comm##*/}" = "claude" ] && { printf '%s' "$key"; return; }
+    [ "${comm##*/}" = "claude" ] && { _INSTANCE_KEY_RESULT="$key"; return; }
+    pid=$ppid
   done
-  printf '%s' "${fallback:-shared}"
+  _INSTANCE_KEY_RESULT="${fallback:-shared}"
 }
-CARRY_FILE="$_CLAUDE_DIR/statusline-instance-carry.$(_instance_key).cache"
+_instance_key
+CARRY_FILE="$_CLAUDE_DIR/statusline-instance-carry.${_INSTANCE_KEY_RESULT}.cache"
 LOCK_DIR="$_CLAUDE_DIR/statusline-log.lock"
 USAGE_CACHE_FILE="$_CLAUDE_DIR/statusline-usage-cache.json"
+USAGE_FIELDS_FILE="$_CLAUDE_DIR/statusline-usage-fields.cache"
 USAGE_FETCH_LOCK="$_CLAUDE_DIR/statusline-usage-fetch.lock"
 RUNWAY_CACHE_FILE="$_CLAUDE_DIR/statusline-runway-allowances.cache"
 AUTH_ERROR_FILE="$_CLAUDE_DIR/statusline-usage-fetch.error"
@@ -79,8 +92,9 @@ LOCK_INFLIGHT_GRACE=60    # lock_age < this → fetch in flight → suppress ⚠
 FETCH_RETRY_COOLDOWN=120  # don't spawn a new fetch more often than this
 LOCK_LEAK_TIMEOUT=600     # lock_age >= this → abandoned (sleep/reboot) → suppress ⚠️
 
-# ── Read stdin ─────────────────────────────────────────────────────────────────
-input=$(cat)
+# ── Read stdin with a Bash builtin ────────────────────────────────────────────
+input=""
+IFS= read -r -d '' input || :
 
 # ── Field extraction (§2) — single jq pass, one field per line (bash 3.2 safe) ─
 {
@@ -135,32 +149,67 @@ workspace_hash() {
   printf '%s' "$h"
 }
 
-# _mtime(path) — file mtime epoch (GNU stat first: -f on Linux means filesystem stat and exits 0
-# with garbage output, so GNU -c %Y must come before BSD -f %m)
-_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+# Detect stat syntax by capability, not $OSTYPE: macOS users often have GNU coreutils
+# first in PATH, and BSD `stat -f` on GNU means "filesystem" (garbage output, exit 0).
+_STAT_GNU=0
+stat -c %Y / >/dev/null 2>&1 && _STAT_GNU=1
 
-# _fsize(path) — file size in bytes (GNU -c %s first, BSD -f %z fallback)
-_fsize() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0; }
+# _mtime(path) — file mtime epoch
+_mtime() {
+  if [ "$_STAT_GNU" = 1 ]; then stat -c %Y "$1" 2>/dev/null || echo 0
+  else stat -f %m "$1" 2>/dev/null || echo 0
+  fi
+}
+
+# _fsize(path) — file size in bytes
+_fsize() {
+  if [ "$_STAT_GNU" = 1 ]; then stat -c %s "$1" 2>/dev/null || echo 0
+  else stat -f %z "$1" 2>/dev/null || echo 0
+  fi
+}
+
+# _file_identity path → inode|high-resolution-mtime|size|epoch-mtime. Keep
+# this together so cache keys need only one metadata snapshot and one stat.
+_file_identity() {
+  if [ "$_STAT_GNU" = 1 ]; then
+    stat -L -c '%i|%y|%s|%Y' "$1" 2>/dev/null || printf '0|0|0|0\n'
+  else
+    stat -L -f '%i|%Fm|%z|%m' "$1" 2>/dev/null || printf '0|0|0|0\n'
+  fi
+}
 
 # _env_opt VAR_NAME default val1 val2 … — case-fold + validate env var (bash 3.2 safe)
 _env_opt() {
   local _var="$1" _def="$2"; shift 2
-  local val; val=$(tr '[:upper:]' '[:lower:]' <<< "${!_var:-$_def}")
-  local v; for v in "$@"; do [ "$val" = "$v" ] && { printf '%s' "$val"; return; }; done
-  printf '%s' "$_def"
+  local val="${!_var:-$_def}" v
+  while [[ "$val" == *$'\n' ]]; do val=${val%$'\n'}; done
+  _ENV_OPT_RESULT="$_def"
+  shopt -s nocasematch
+  for v in "$@"; do [[ "$val" == "$v" ]] && { _ENV_OPT_RESULT="$v"; break; }; done
+  shopt -u nocasematch
 }
 
-# _fmt_money value [decimals=2] — locale-aware monetary format via integer math.
-# Always emits $DECIMAL_POINT as separator; never calls locale-sensitive printf.
-_fmt_money() {
-  local v=$1 d=${2:-2}
-  awk -v x="$v" -v d="$d" -v dp="$DECIMAL_POINT" 'BEGIN{
-    mult = 1; for (i=0;i<d;i++) mult *= 10
+# Shared awk money(x, d): locale-aware monetary format via integer math (needs -v dp=).
+# Always emits dp as separator; never calls locale-sensitive printf.
+_AWK_MONEY='
+  function money(x, d,   mult, c, sign, i) {
+    mult = 1; for (i = 0; i < d; i++) mult *= 10
     c = int(x*mult + (x>=0 ? 0.5 : -0.5))
-    sign=""; if (c<0) { sign="-"; c=-c }
-    if (d==0) { printf "%s%d", sign, c }
-    else      { fmt = "%s%d%s%0" d "d"; printf fmt, sign, int(c/mult), dp, c%mult }
+    sign = ""; if (c < 0) { sign = "-"; c = -c }
+    if (d == 0) return sprintf("%s%d", sign, c)
+    return sprintf("%s%d%s%0" d "d", sign, int(c/mult), dp, c%mult)
   }'
+
+# _fmt_money value [decimals=2]
+_fmt_money() {
+  awk -v x="$1" -v d="${2:-2}" -v dp="$DECIMAL_POINT" "$_AWK_MONEY"'
+    BEGIN { printf "%s", money(x, d) }'
+}
+
+# _fmt_money_pair a b — two 2-decimal values, one per line, in one awk call
+_fmt_money_pair() {
+  awk -v a="$1" -v b="$2" -v dp="$DECIMAL_POINT" "$_AWK_MONEY"'
+    BEGIN { printf "%s\n%s\n", money(a, 2), money(b, 2) }'
 }
 
 # _fmt_cents cents [decimals=2] — convert integer cents to USD string, locale-aware decimal point
@@ -183,24 +232,24 @@ _cost_same() {
 _mid_ellipsis() {
   local str="$1" target="$2"
   local slen="${#str}"
-  if (( slen <= target )); then printf '%s' "$str"; return; fi
-  if (( target < 3 )); then printf '%s' "${str:0:$target}"; return; fi
+  if (( slen <= target )); then _FORMAT_RESULT="$str"; return; fi
+  if (( target < 3 )); then _FORMAT_RESULT="${str:0:$target}"; return; fi
   local budget=$(( target - 1 ))   # 1 char for "…"
   local head=$(( budget * 4 / 10 ))
   (( head < 1 )) && head=1
   local tail=$(( budget - head ))
   local tail_start=$(( slen - tail ))
-  printf '%s' "${str:0:$head}…${str:$tail_start}"
+  _FORMAT_RESULT="${str:0:$head}…${str:$tail_start}"
 }
 
 # _shorten_path(str, max) — slash-aware shortener for CWD and branch names
 _shorten_path() {
   local str="$1" max="$2"
-  if (( ${#str} <= max )); then printf '%s' "$str"; return; fi
+  if (( ${#str} <= max )); then _FORMAT_RESULT="$str"; return; fi
 
   # Min-savings guard: a "…" insertion costs 1 char; if the string is
   # only a few chars over budget the ellipsized form is not worthwhile.
-  if (( ${#str} - max < 5 )); then printf '%s' "$str"; return; fi
+  if (( ${#str} - max < 5 )); then _FORMAT_RESULT="$str"; return; fi
 
   # Tokenize on '/'. Bash 3.2: read each segment individually.
   local IFS='/'
@@ -231,7 +280,7 @@ _shorten_path() {
   local candidate="${prefix}/${last}"
 
   if (( ${#candidate} <= max )); then
-    printf '%s' "$candidate"
+    _FORMAT_RESULT="$candidate"
     return
   fi
 
@@ -244,12 +293,13 @@ _shorten_path() {
   # alternative mid-ellipsis would retain less than half of it, prefer the
   # cleaner form. May exceed max by up to 1 char.
   if (( last_budget >= 3 && ${#last} <= max - 1 && n <= 4 && (last_budget - 1) * 2 < ${#last} )); then
-    printf '%s' "…/${last}"
+    _FORMAT_RESULT="…/${last}"
     return
   fi
 
   if (( last_budget >= 3 )); then
-    printf '%s' "${prefix}/$(_mid_ellipsis "$last" "$last_budget")"
+    _mid_ellipsis "$last" "$last_budget"
+    _FORMAT_RESULT="${prefix}/${_FORMAT_RESULT}"
     return
   fi
 
@@ -261,11 +311,12 @@ _shorten_path() {
     local collapsed_prefix="${parts[0]}/${first_inter}/…/${second_to_last_inter}"
     local collapsed_budget=$(( max - ${#collapsed_prefix} - 1 ))
     if (( collapsed_budget >= 3 )); then
-      printf '%s' "${collapsed_prefix}/$(_mid_ellipsis "$last" "$collapsed_budget")"
+      _mid_ellipsis "$last" "$collapsed_budget"
+      _FORMAT_RESULT="${collapsed_prefix}/${_FORMAT_RESULT}"
       return
     fi
     if (( collapsed_budget > 0 && ${#last} <= collapsed_budget )); then
-      printf '%s' "${collapsed_prefix}/${last}"
+      _FORMAT_RESULT="${collapsed_prefix}/${last}"
       return
     fi
   fi
@@ -323,18 +374,33 @@ _release_lock() {
 # §11: fmt_ctx_k(n) — format token count with optional k suffix
 fmt_ctx_k() {
   local n=$1
-  awk -v n="$n" 'BEGIN { if (n >= 1000) printf "%dk", int((n+500)/1000); else printf "%d", n }'
+  if [ "$n" -ge 1000 ] 2>/dev/null; then _FMT_CTX_RESULT="$(( (n + 500) / 1000 ))k"
+  else _FMT_CTX_RESULT="${n:-0}"
+  fi
 }
 
 # ── Persistent state (§4.1, §4.2) ─────────────────────────────────────────────
 NOW=$(date +%s)
-ws_hash=$(workspace_hash "$cwd")
-
-# Session ID fallback (§13)
 [ -z "$session_id" ] && session_id="anon"
-
-# Initialize baseline_cost to current cost (no-baseline fallback)
 mkdir -p "$_CLAUDE_DIR"
+
+# Carry file lines 1-3: session_id, last_cost, carry (§4.3). Lines 4-5 cache the
+# workspace hash for the last cwd, saving a hash fork on every render.
+_cf_sid="" _cf_pcost="" _cf_carry="" _cf_cwd="" _cf_ws_hash=""
+_first_instance_render=1
+if [ -f "$CARRY_FILE" ]; then
+  _first_instance_render=0
+  {
+    IFS= read -r _cf_sid; IFS= read -r _cf_pcost; IFS= read -r _cf_carry
+    IFS= read -r _cf_cwd; IFS= read -r _cf_ws_hash
+  } < "$CARRY_FILE"
+fi
+if [ -n "$_cf_ws_hash" ] && [ "$_cf_cwd" = "$cwd" ]; then
+  ws_hash="$_cf_ws_hash"
+else
+  ws_hash=$(workspace_hash "$cwd")
+fi
+
 baseline_cost="$cost"
 
 if _acquire_lock; then
@@ -362,7 +428,7 @@ if _acquire_lock; then
     fi
   else
     baseline_cost="$cost"
-    printf '%s\t%.6f\t%d\t%d\n' "$session_id" "$cost_6f" "$NOW" "$NOW" >> "$BASELINE_FILE"
+    printf '%s\t%s\t%d\t%d\n' "$session_id" "$cost_6f" "$NOW" "$NOW" >> "$BASELINE_FILE"
   fi
 
   # ── Global usage log append + prune (§4.1) ─────────────────────────────────
@@ -399,8 +465,7 @@ session_cost=$(awk -v inst="$cost" -v base="$baseline_cost" \
 # session_id. We detect this (session change or cost decrease) and accumulate the
 # pre-/clear cost so ∑ⁱ reflects total spend across all /clears this process.
 instance_carry=0
-if [ -f "$CARRY_FILE" ]; then
-  { IFS= read -r _cf_sid; IFS= read -r _cf_pcost; IFS= read -r _cf_carry; } < "$CARRY_FILE"
+if [ "$_first_instance_render" = 0 ]; then
   if [ "$_cf_sid" = "$session_id" ] && \
      awk -v c="$cost_6f" -v p="${_cf_pcost:-0}" 'BEGIN{exit (c+0 >= p+0 - 0.001 ? 0 : 1)}'; then
     instance_carry="${_cf_carry:-0}"
@@ -414,22 +479,29 @@ else
   find "$_CLAUDE_DIR" -maxdepth 1 -name 'statusline-instance-carry.*.cache' -mtime +1 -delete 2>/dev/null
   rm -f "$_CLAUDE_DIR/statusline-instance-carry.cache"
 fi
-printf '%s\n%s\n%s\n' "$session_id" "$cost_6f" "$instance_carry" > "$CARRY_FILE"
+# Rewritten every render: its mtime is the liveness signal for the stale-file reap.
+printf '%s\n%s\n%s\n%s\n%s\n' "$session_id" "$cost_6f" "$instance_carry" "$cwd" "$ws_hash" > "$CARRY_FILE"
 instance_cost=$(awk -v carry="$instance_carry" -v sess="$session_cost" \
   'BEGIN{printf "%.6f", carry+0 + sess+0}')
 
-cost_mode=$(_env_opt CLAUDE_STATUSLINE_COST_CURRENT on on session instance off)
-loadavg_mode=$(_env_opt CLAUDE_STATUSLINE_COST_LOADAVG on on spent_only off)
-ultracode_mode=$(_env_opt CLAUDE_STATUSLINE_ULTRACODE on on off)
-sign_mode=$(_env_opt CLAUDE_STATUSLINE_BUDGET_SIGN_MODE neutral neutral used_minus remaining_plus both)
-show_pace_ratio=$(_env_opt CLAUDE_STATUSLINE_SHOW_PACE_RATIO on on off)
-git_status_mode=$(_env_opt CLAUDE_STATUSLINE_GIT_STATUS off off dirty on)
-git_untracked_mode=$(_env_opt CLAUDE_STATUSLINE_GIT_UNTRACKED on on off)
+_env_opt CLAUDE_STATUSLINE_COST_CURRENT on on session instance off; cost_mode=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_COST_LOADAVG on on spent_only off; loadavg_mode=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_ULTRACODE on on off; ultracode_mode=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_BUDGET_SIGN_MODE neutral neutral used_minus remaining_plus both; sign_mode=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_SHOW_PACE_RATIO on on off; show_pace_ratio=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_GIT_STATUS off off dirty on; git_status_mode=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_GIT_UNTRACKED on on off; git_untracked_mode=$_ENV_OPT_RESULT
+_env_opt CLAUDE_STATUSLINE_PERF_BADGE on on off cache_only latency_only; perf_mode=$_ENV_OPT_RESULT
 
 hours_per_day="${CLAUDE_STATUSLINE_BUDGET_HOURS_PER_DAY:-6}"
 awk -v h="$hours_per_day" 'BEGIN { exit (h+0 > 0 ? 0 : 1) }' </dev/null 2>/dev/null || hours_per_day=6
 
-work_days_str=$(printf '%s' "${CLAUDE_STATUSLINE_BUDGET_WORK_DAYS:-12345}" | tr -cd '1-7')
+work_days_str=""
+_work_days_raw=${CLAUDE_STATUSLINE_BUDGET_WORK_DAYS:-12345}
+for (( _wd_i=0; _wd_i<${#_work_days_raw}; _wd_i++ )); do
+  _wd_ch=${_work_days_raw:_wd_i:1}
+  case "$_wd_ch" in [1-7]) work_days_str+="$_wd_ch" ;; esac
+done
 [ -z "$work_days_str" ] && work_days_str="12345"
 
 holidays_raw="${CLAUDE_STATUSLINE_BUDGET_HOLIDAYS:-}"
@@ -437,8 +509,7 @@ extra_preview_pct="${CLAUDE_STATUSLINE_EXTRA_PREVIEW_PCT:-75}"
 
 cost_seg=""
 if [ "$cost_mode" != "off" ]; then
-  inst_fmt=$(_fmt_money "$instance_cost")
-  sess_fmt=$(_fmt_money "$session_cost")
+  { IFS= read -r inst_fmt; IFS= read -r sess_fmt; } < <(_fmt_money_pair "$instance_cost" "$session_cost")
   if [ "$cost_mode" = "instance" ]; then
     cost_seg="${RESET}${BLUE}${BOLD}∑ⁱ\$${inst_fmt}${RESET}"
   else
@@ -537,22 +608,30 @@ calc_spent_all() {
 _roll_slot() {
   local label="$1" spent="$2" nodata="$3"
   local smode="${4:-neutral}" allowance="${5:-}" bcolor="${6:-}"
-  local allow_sfx=""
+  local allow_sfx="" allow_fmt spent_fmt remaining spent_pos
+  # One awk for all slot values; same rounding as _fmt_money, and "remaining"
+  # keeps awk's %.6g print step that the original two-call pipeline had.
+  { IFS= read -r allow_fmt; IFS= read -r spent_fmt; IFS= read -r remaining; IFS= read -r spent_pos; } < <(
+    awk -v a="$allowance" -v s="$spent" -v dp="$DECIMAL_POINT" "$_AWK_MONEY"'
+      BEGIN {
+        r = a - s; r = (r > 0 ? r : 0)
+        if (r != int(r)) r = sprintf("%.6g", r) + 0
+        print (a == "" ? "" : money(a, 0))
+        print money(s, 2)
+        print (a == "" ? "" : money(r, 2))
+        print (s+0 > 0 ? 1 : 0)
+      }')
   if [ -n "$allowance" ]; then
-    allow_sfx="/${DIM}\$$(_fmt_money "$allowance" 0)${RESET}"
+    allow_sfx="/${DIM}\$${allow_fmt}${RESET}"
   fi
   if [ "$nodata" = "1" ]; then
-    printf '%s' "${label}:${DIM}—${RESET}${allow_sfx}"
+    _ROLL_SLOT_RESULT="${label}:${DIM}—${RESET}${allow_sfx}"
     return
   fi
-  local remaining=""
-  [ -n "$allowance" ] && remaining=$(_fmt_money \
-    "$(awk -v a="$allowance" -v s="$spent" 'BEGIN{ r=a-s; print (r>0?r:0) }')")
   local out="${label}:"
-  local spent_fmt; spent_fmt=$(_fmt_money "$spent")
   case "$smode" in
     used_minus)
-      if awk -v s="$spent" 'BEGIN{exit (s+0>0?0:1)}'; then
+      if [ "$spent_pos" = 1 ]; then
         out+="${bcolor}-\$${spent_fmt}${RESET}"
       else
         out+="\$${spent_fmt}"
@@ -577,7 +656,7 @@ _roll_slot() {
         out+="${DIM}\$${spent_fmt}${RESET}${allow_sfx}"
       fi ;;
   esac
-  printf '%s' "$out"
+  _ROLL_SLOT_RESULT="$out"
 }
 
 # ── Line 1 display budget (§7.2, §7.3) ───────────────────────────────────────
@@ -608,20 +687,22 @@ case "$_BRANCH_MAXLEN_raw" in (*[!0-9]*|'') _BRANCH_MAXLEN=$_DEFAULT_BRANCH_MAXL
 #      flag is required — `stty size < /dev/$tty` returns ENOTTY under Claude Code ≥ 2.1.139.
 #   5. _TERM_W_FALLBACK — wide value so undetected width does not cause false compression.
 _term_width_from_ancestor_pty() {
-  local pid=$$
-  local tty w _depth
+  # Start at the parent: ancestors 1..8 are checked, never this process itself.
+  local pid=$PPID ppid
+  local tty w _rows _depth
   for _depth in 1 2 3 4 5 6 7 8; do
-    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
     [ -z "$pid" ] || [ "$pid" = "0" ] || [ "$pid" = "1" ] && return 1
-    tty=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')
-    [ -z "$tty" ] || [ "$tty" = "??" ] || [ "$tty" = "?" ] && continue
+    ppid="" tty=""
+    read -r ppid tty < <(ps -o ppid=,tty= -p "$pid" 2>/dev/null)
+    if [ -z "$tty" ] || [ "$tty" = "??" ] || [ "$tty" = "?" ]; then pid=$ppid; continue; fi
     # Try macOS BSD stty (-f), then Linux GNU stty (-F), then redirect fallback
-    w=$(stty -f "/dev/$tty" size 2>/dev/null | awk '{print $2}') \
-      || w=$(stty -F "/dev/$tty" size 2>/dev/null | awk '{print $2}') \
-      || w=$(stty size < "/dev/$tty" 2>/dev/null | awk '{print $2}')
+    read -r _rows w < <(stty -f "/dev/$tty" size 2>/dev/null) \
+      || read -r _rows w < <(stty -F "/dev/$tty" size 2>/dev/null) \
+      || read -r _rows w < <(stty size < "/dev/$tty" 2>/dev/null)
     if [ -n "$w" ] && [ "$w" -gt 0 ] 2>/dev/null; then
       printf '%s' "$w"; return 0
     fi
+    pid=$ppid
   done
   return 1
 }
@@ -687,10 +768,14 @@ _branch_budget=$(( _combined_budget * 55 / 100 ))
 
 # Resolve branch early so CWD gets the actual remaining space, not a worst-case proxy.
 _branch_disp=""
-if [ -n "$cwd" ] && git -C "$cwd" --no-optional-locks rev-parse --git-dir >/dev/null 2>&1; then
-  _branch_raw=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null)
-  [ -z "$_branch_raw" ] && _branch_raw=$(git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
-  [ -n "$_branch_raw" ] && _branch_disp=$(_shorten_path "$_branch_raw" "$_branch_budget")
+if [ -n "$cwd" ]; then
+  _branch_raw=$(git -C "$cwd" --no-optional-locks rev-parse --abbrev-ref HEAD 2>/dev/null)
+  # "HEAD" means no commits yet (symbolic-ref still names the branch) or detached HEAD.
+  if [ "$_branch_raw" = HEAD ]; then
+    _branch_raw=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null) ||
+      _branch_raw=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
+  fi
+  if [ -n "$_branch_raw" ]; then _shorten_path "$_branch_raw" "$_branch_budget"; _branch_disp=$_FORMAT_RESULT; fi
 fi
 
 # §7.3.1 Git status markers (opt-in via CLAUDE_STATUSLINE_GIT_STATUS, off by default —
@@ -767,7 +852,7 @@ line1=" ${RESET}"
 # §7.2 CWD segment (yellow)
 if [ -n "$cwd" ]; then
   cwd_disp="${cwd/#$HOME/\~}"
-  cwd_disp=$(_shorten_path "$cwd_disp" "$_cwd_budget")
+  _shorten_path "$cwd_disp" "$_cwd_budget"; cwd_disp=$_FORMAT_RESULT
   line1+="${YELLOW}${cwd_disp}${RESET}"
 fi
 
@@ -833,8 +918,8 @@ else
       if (W > w) W = w
       printf "%d %d\n", t, W
     }')
-  used_k=$(fmt_ctx_k "$used_tokens")
-  win_k=$(fmt_ctx_k "$W")
+  fmt_ctx_k "$used_tokens"; used_k=$_FMT_CTX_RESULT
+  fmt_ctx_k "$W"; win_k=$_FMT_CTX_RESULT
 
   # Effective ceiling E
   E=95
@@ -882,30 +967,6 @@ else
 fi
 
 # ── Performance badge computation (§8.1, §3.1) ────────────────────────────────
-perf_mode=$(_env_opt CLAUDE_STATUSLINE_PERF_BADGE on on off cache_only latency_only)
-
-_perf_level_for_cache() {
-  awk -v r="$1" 'BEGIN {
-    if (r == "") { print -1; exit }
-    r += 0
-    if      (r >= 95) print 0
-    else if (r >= 90) print 1
-    else if (r >= 75) print 2
-    else              print 3
-  }'
-}
-
-_perf_level_for_latency() {
-  awk -v d="$1" 'BEGIN {
-    if (d == "") { print -1; exit }
-    d += 0
-    if      (d <= 10) print 0
-    else if (d <= 30) print 1
-    else if (d <= 60) print 2
-    else              print 3
-  }'
-}
-
 _build_perf_badge() {
   local level="$1"
   local cols=("$DOT_GREEN" "$DOT_YELLOW" "$DOT_ORANGE" "$DOT_RED")
@@ -917,14 +978,15 @@ _build_perf_badge() {
       out+="${DOT_GREY}●${RESET}"
     fi
   done
-  printf '%s' "$out"
+  _FORMAT_RESULT="$out"
 }
 
 perf_badge=""
 if [ "$perf_mode" != "off" ]; then
-  hit_rate="" avg_resp=""
+  cache_level=-1 latency_level=-1
   if [ -n "$transcript_path" ] && [ -f "$transcript_path" ] && [ -r "$transcript_path" ]; then
-    signals=$(jq -rs '
+    # Levels are computed in jq (same thresholds as §8.1) to avoid two extra awk forks.
+    read -r cache_level latency_level < <(jq -rs '
       def usage: (.message.usage // .toolUseResult.usage // null);
       def ts:
         .timestamp as $t |
@@ -948,14 +1010,12 @@ if [ "$perf_mode" != "off" ]; then
            else . end
         )) as $lat
       | (if $lat.n > 0 then ($lat.s / $lat.n) else null end) as $avg_resp
-      | "\($hit_rate // "")\t\($avg_resp // "")"
+      | [ (if $hit_rate == null then -1 elif $hit_rate >= 95 then 0 elif $hit_rate >= 90 then 1 elif $hit_rate >= 75 then 2 else 3 end),
+          (if $avg_resp == null then -1 elif $avg_resp <= 10 then 0 elif $avg_resp <= 30 then 1 elif $avg_resp <= 60 then 2 else 3 end) ]
+      | @tsv
     ' "$transcript_path" 2>/dev/null)
-    hit_rate="${signals%%	*}"
-    avg_resp="${signals#*	}"
+    : "${cache_level:=-1}" "${latency_level:=-1}"
   fi
-
-  cache_level=$(_perf_level_for_cache "$hit_rate")
-  latency_level=$(_perf_level_for_latency "$avg_resp")
 
   case "$perf_mode" in
     cache_only)   overall_level="$cache_level" ;;
@@ -972,22 +1032,27 @@ if [ "$perf_mode" != "off" ]; then
       fi ;;
   esac
 
-  perf_badge=$(_build_perf_badge "$overall_level")
+  _build_perf_badge "$overall_level"; perf_badge=$_FORMAT_RESULT
 fi
 
 # ── Utility: visible-length measurement ──────────────────────────────────────
 
 # _visible_len str — ANSI-stripped display column count; emoji (4-byte UTF-8) count as 2
 _visible_len() {
-  printf '%s' "$1" | LC_ALL=C awk -v ESC='\033' '
-    BEGIN { pat = ESC "\\[[0-9;]*[A-Za-z]" }
-    {
-      s = $0
+  LC_ALL=C awk -v ESC='\033' -v s="$1" -v s2="${2-}" -v two="${2+x}" '
+    BEGIN {
+      pat = ESC "\\[[0-9;]*[A-Za-z]"
+      print _visible(s)
+      if (two != "") print _visible(s2)
+    }
+    function _visible(s, n) {
+      n = 0
       while (match(s, pat)) {
         n += _cols(substr(s, 1, RSTART - 1))
         s  = substr(s, RSTART + RLENGTH)
       }
       n += _cols(s)
+      return n
     }
     function _cols(t,    i, b, c) {
       c = 0; i = 1
@@ -1001,7 +1066,6 @@ _visible_len() {
       }
       return c
     }
-    END { print n+0 }
   '
 }
 
@@ -1174,7 +1238,7 @@ fi
 # Phase 2 — read cache state
 cache_age=999999
 if [ -f "$USAGE_CACHE_FILE" ]; then
-  cache_mtime=$(_mtime "$USAGE_CACHE_FILE")
+  IFS='|' read -r cache_inode cache_identity_mtime cache_size cache_mtime < <(_file_identity "$USAGE_CACHE_FILE")
   cache_age=$(( NOW - ${cache_mtime:-0} ))
 fi
 
@@ -1204,6 +1268,11 @@ if [ -f "$USAGE_FETCH_LOCK" ] && [ "$_lock_age" -ge "$LOCK_LEAK_TIMEOUT" ]; then
   _lock_age=999999
 fi
 
+# Auth error flag — read before the fetch spawn so a fast-failing fetcher
+# cannot flip this render's state (same rule as Phase 3).
+_auth_error=0
+[ -f "$AUTH_ERROR_FILE" ] && _auth_error=1
+
 # Phase 5 — fetch trigger (rate-limited by FETCH_RETRY_COOLDOWN)
 _need_refresh=0
 if [ "$cache_age" -ge "$CACHE_TTL" ]; then
@@ -1219,19 +1288,26 @@ if [ "$_need_refresh" = "1" ]; then
   ( _fetch_usage_cache_bg & ) >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
 fi
 
-# Parse cache fields — single jq pass
+# Parse cache fields once per source identity. The JSON is replaced atomically
+# by the fetcher, so inode + high-resolution mtime + size is a stable hot key.
 _fh_util="" _sd_util="" _fh_resets="" _sd_resets=""
 _ex_enabled="" _ex_used="" _ex_limit=""
 if [ -f "$USAGE_CACHE_FILE" ]; then
-  {
-    IFS= read -r _fh_util
-    IFS= read -r _sd_util
-    IFS= read -r _fh_resets
-    IFS= read -r _sd_resets
-    IFS= read -r _ex_enabled
-    IFS= read -r _ex_used
-    IFS= read -r _ex_limit
-  } < <(jq -r '
+  _usage_fields_hit=0
+  if [ -f "$USAGE_FIELDS_FILE" ]; then
+    {
+      IFS= read -r _uf_version; IFS= read -r _uf_inode; IFS= read -r _uf_mtime; IFS= read -r _uf_size
+      IFS= read -r _fh_util; IFS= read -r _sd_util; IFS= read -r _fh_resets; IFS= read -r _sd_resets
+      IFS= read -r _ex_enabled; IFS= read -r _ex_used; IFS= read -r _ex_limit
+      IFS= read -r _uf_complete
+    } < "$USAGE_FIELDS_FILE"
+    [ "$_uf_version" = 2 ] && [ "$_uf_complete" = complete ] && [ "$_uf_inode" = "$cache_inode" ] && [ "$_uf_mtime" = "$cache_identity_mtime" ] && [ "$_uf_size" = "$cache_size" ] && _usage_fields_hit=1
+  fi
+  if [ "$_usage_fields_hit" = 0 ]; then
+    {
+      IFS= read -r _fh_util; IFS= read -r _sd_util; IFS= read -r _fh_resets; IFS= read -r _sd_resets
+      IFS= read -r _ex_enabled; IFS= read -r _ex_used; IFS= read -r _ex_limit
+    } < <(jq -r '
       ((.five_hour.utilization // null) | if . then (. + 0.5 | floor | tostring) else "" end),
       ((.seven_day.utilization // null) | if . then (. + 0.5 | floor | tostring) else "" end),
       (.five_hour.resets_at // ""),
@@ -1240,11 +1316,10 @@ if [ -f "$USAGE_CACHE_FILE" ]; then
       (.extra_usage.used_credits // ""),
       (.extra_usage.monthly_limit // "")
     ' "$USAGE_CACHE_FILE" 2>/dev/null)
+    _uf_tmp="$USAGE_FIELDS_FILE.$_TMP_TAG.tmp"
+    printf '2\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\ncomplete\n' "$cache_inode" "$cache_identity_mtime" "$cache_size" "$_fh_util" "$_sd_util" "$_fh_resets" "$_sd_resets" "$_ex_enabled" "$_ex_used" "$_ex_limit" > "$_uf_tmp" && mv "$_uf_tmp" "$USAGE_FIELDS_FILE"
+  fi
 fi
-
-# Auth error flag — computed once, used in multiple sections below
-_auth_error=0
-[ -f "$AUTH_ERROR_FILE" ] && _auth_error=1
 
 # _plan_slot label int color resets — renders one Pro/Max utilization slot
 _plan_slot() {
@@ -1303,7 +1378,7 @@ if [ -n "$_fh_util" ]; then
 fi
 
 # ── Enterprise monthly display (§8.4) ─────────────────────────────────────────
-_allow_1h="" _allow_1d=""
+_allow_15m="" _allow_1h="" _allow_1d=""
 
 if [ -z "$_fh_util" ] && [ "$_ex_enabled" = "true" ] && [ -n "$_ex_limit" ]; then
   _ex_used_v="${_ex_used:-0}"
@@ -1521,7 +1596,10 @@ if [ "$loadavg_mode" != "off" ] && [ -f "$LOG_FILE" ]; then
     _bc_15m="" _bc_1h="" _bc_1d=""
   fi
   # 15m: colored but no allowance suffix (pass empty 5th arg, bcolor as 6th)
-  _spend_seg="${DIM}💸${RESET}  $(_roll_slot 15m "$s15" "$nd15" "$sign_mode" "" "$_bc_15m")  $(_roll_slot 1h "$s1h" "$nd1h" "$sign_mode" "$_r_allow_1h" "$_bc_1h")  $(_roll_slot 1d "$s1d" "$nd1d" "$sign_mode" "$_r_allow_1d" "$_bc_1d")"
+  _roll_slot 15m "$s15" "$nd15" "$sign_mode" "" "$_bc_15m"; _slot_15m=$_ROLL_SLOT_RESULT
+  _roll_slot 1h "$s1h" "$nd1h" "$sign_mode" "$_r_allow_1h" "$_bc_1h"; _slot_1h=$_ROLL_SLOT_RESULT
+  _roll_slot 1d "$s1d" "$nd1d" "$sign_mode" "$_r_allow_1d" "$_bc_1d"; _slot_1d=$_ROLL_SLOT_RESULT
+  _spend_seg="${DIM}💸${RESET}  ${_slot_15m}  ${_slot_1h}  ${_slot_1d}"
 elif [ "$loadavg_mode" != "off" ]; then
   # log file doesn't exist yet (very first run before lock acquired or log created)
   _spend_seg="${DIM}💸${RESET}  15m:${DIM}—${RESET}  1h:${DIM}—${RESET}  1d:${DIM}—${RESET}"
@@ -1531,8 +1609,8 @@ fi
 # Uses _TERM_W_RAW (pre-floor) so narrow terminals (<88) still trigger suppression.
 if [ -n "$_spend_seg" ]; then
   _line2_available=$(( _TERM_W_RAW - 3 ))
-  _len_without=$(( $(_visible_len "$line2") - 3 ))
-  _len_spend=$(_visible_len "$_spend_seg")
+  { IFS= read -r _len_without; IFS= read -r _len_spend; } < <(_visible_len "$line2" "$_spend_seg")
+  _len_without=$(( _len_without - 3 ))
 
   if [ "$_len_without" -le "$_line2_available" ] && \
      [ $(( _len_without + _len_spend )) -gt "$_line2_available" ]; then
