@@ -991,9 +991,15 @@ if [ "$perf_mode" != "off" ]; then
       def ts:
         .timestamp as $t |
         if   ($t | type) == "number" then (if $t > 1e12 then $t/1000 else $t end)
-        elif ($t | type) == "string" then ($t | fromdateiso8601? // null)
+        elif ($t | type) == "string" then
+          # §8.1.2: Claude Code writes fractional seconds, which fromdateiso8601 rejects.
+          (($t | sub("\\.[0-9]+(?<z>Z|[+-][0-9]{2}:[0-9]{2})$"; "\(.z)") | sub("[+-]00:00$"; "Z") | fromdateiso8601?)
+           // ($t | tonumber? | until(. <= 9999999999; . / 1000))
+           // null)
         elif ($t | type) == "object" then ($t.epoch // $t.seconds // null)
-        else null end;
+        else null end
+        # Only numbers reach the latency subtraction; anything else would abort jq.
+        | if type == "number" then . else null end;
       . as $rows
       | ([$rows[] | usage | select(. != null)]) as $u
       | ([$u[] | (.cache_read_input_tokens // 0)] | add // 0) as $hits
