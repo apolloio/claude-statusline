@@ -253,3 +253,24 @@ load test_helper
   CLAUDE_STATUSLINE_PERF_BADGE=cache_only run_statusline "$(make_json transcript="$t")"
   assert_raw_line2_contains "${ANSI_DOT_GREEN}"
 }
+
+@test "perf: text toolUseResult does not hide the cache signal" {
+  local t="$BATS_TEST_TMPDIR/t_tool_text.jsonl"
+  printf '%s\n' \
+    '{"type":"assistant","timestamp":100,"message":{"usage":{"input_tokens":1,"cache_read_input_tokens":99}}}' \
+    '{"type":"user","timestamp":101,"toolUseResult":"Error: file not found"}' \
+    '{"type":"user","timestamp":102,"message":"plain text message"}' > "$t"
+  CLAUDE_STATUSLINE_PERF_BADGE=cache_only run_statusline "$(make_json transcript="$t")"
+  assert_raw_line2_contains "${ANSI_DOT_GREEN}"
+}
+
+@test "perf: text message falls back to toolUseResult usage and keeps latency" {
+  local t="$BATS_TEST_TMPDIR/t_msg_text.jsonl"
+  printf '%s\n' \
+    '{"type":"user","timestamp":100,"message":"plain text","toolUseResult":{"usage":{"input_tokens":1,"cache_read_input_tokens":99}}}' \
+    '{"type":"assistant","timestamp":103,"toolUseResult":"Error: denied"}' > "$t"
+  CLAUDE_STATUSLINE_PERF_BADGE=cache_only run_statusline "$(make_json transcript="$t")"
+  assert_raw_line2_contains "${ANSI_DOT_GREEN}"
+  CLAUDE_STATUSLINE_PERF_BADGE=latency_only run_statusline "$(make_json transcript="$t")"
+  assert_raw_line2_contains "${ANSI_DOT_GREEN}"
+}
