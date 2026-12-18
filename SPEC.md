@@ -110,7 +110,7 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 **Format:** one row per line: `<epoch_seconds> <session_id> <cost_usd> <workspace_hash>`  
 - `workspace_hash` = SHA-256 of `cwd` (fallback: `cksum` digest; fallback: `"empty"`).  
 **Purpose:** Time series for rolling 💸 spend windows (15m, 1h, 1d).  
-**Write:** appended unconditionally on every invocation with `NOW session_id cost workspace_hash`.  
+**Write:** appended unconditionally on every invocation with `NOW session_id cost workspace_hash`. The workspace hash is reused from the instance carry file (§4.3) while `cwd` is unchanged.
 **Prune:** size-gated — run only when `file_size > LOG_PRUNE_SIZE_MAX` (≈256 KB). When triggered, keep:
 - All rows within the last 36 h.
 - One anchor per `session_id`: the single most-recent row older than 36 h for each unique `session_id`. Anchors let the window algorithm detect spend that started before the 36 h horizon without bloating the file.
@@ -131,9 +131,9 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 
 ### 4.3 Instance carry cache
 **Path:** `~/.claude/statusline-instance-carry.<instance_key>.cache`  
-**Format:** 3 lines: `session_id`, `last_cost` (float), `carry` (float).  
+**Format:** 5 lines: `session_id`, `last_cost` (float), `carry` (float), `last_cwd`, `workspace_hash` (of `last_cwd`). Older three-line files are read as-is; lines 4–5 are added on the next write.
 **Purpose:** ∑ⁱ (total cost across all `/clear` resets in this process) — Claude Code resets `cost.total_cost_usd` to 0 at each `/clear` while generating a new `session_id`, so this file carries the pre-/clear accumulated cost forward.  
-**Write:** every invocation (overwrite, no lock — single-line write, last-writer-wins is acceptable).  
+**Write:** every invocation (overwrite, no lock — the file is scoped to one instance). The rewrite also keeps the mtime fresh, which the stale-file reap below uses as the liveness signal.
 **Detection:** session change (`session_id` differs from stored) OR cost decrease (`cost < last_cost - 0.001`) triggers accumulation: `carry += last_cost`. Otherwise `carry` is unchanged and `last_cost` is updated to current cost.  
 **Instance cost formula:** `instance_cost = carry + session_cost`.
 
@@ -141,7 +141,7 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 - If `CLAUDE_STATUSLINE_INSTANCE_ID` is set, it is used verbatim as the key (advanced/testing override).
 - Otherwise, walk the `ppid` chain from `$$` (max 4 hops, same idiom as `_term_width_from_ancestor_pty()` in §11). At each hop, the ancestor's `comm` basename is checked; the first ancestor named `claude` supplies the key `<pid>-<lstart digits>` (the process start time, digits only, guards against a recycled pid reattaching to a dead instance's carry — the original bug).
 - **Fallbacks**, in order: if no ancestor named `claude` is found within 4 hops, the hop-1 parent's `<pid>-<lstart digits>` is used (covers wrapper-shell statusline configs); if `ps` yields nothing at all, the literal key `shared` is used.
-- **Stale-file reap:** on an instance's first render (i.e. when its keyed `CARRY_FILE` does not yet exist), two cleanup actions run once: `find ~/.claude -maxdepth 1 -name 'statusline-instance-carry.*.cache' -mtime +1 -delete` removes carry files from instances that exited more than a day ago, and the pre-fix single global file `~/.claude/statusline-instance-carry.cache` is removed if present (clears stale carry left over from before per-instance keying).
+- **Stale-file reap:** on an instance's first render, carry files idle for a day are removed; the pre-fix global carry file is also removed if present.
 
 ### 4.3 OAuth usage cache
 **Path:** `~/.claude/statusline-usage-cache.json`  
@@ -149,6 +149,11 @@ All files live under `~/.claude/` by default. Set `CLAUDE_STATUSLINE_STATE_DIR` 
 **Purpose:** Pro/Max plan utilization + Enterprise extra_usage budget.  
 **TTL:** `CACHE_TTL = 300 s`. Refresh triggered in background when `cache_age ≥ CACHE_TTL`.  
 **Stale threshold:** `cache_age ≥ 3 × CACHE_TTL` (≥15 min). Whether stale styling (⚠️, STRIKETHROUGH) is shown depends on the lock-age window — see §4.4.
+
+#### 4.3.2 OAuth fields cache
+**Path:** `~/.claude/statusline-usage-fields.cache`
+**Purpose:** stores the seven parsed JSON values used by Pro/Max and Enterprise displays, so renders skip the `jq` parse while the OAuth response is unchanged.
+**Invalidation:** keyed by the source file's inode, high-resolution mtime, and size, so replacement and same-size rewrites are detected. Invalid or incompatible data is ignored and replaced atomically; no user migration is required.
 
 ### 4.4 OAuth fetch lock
 **Path:** `~/.claude/statusline-usage-fetch.lock`  

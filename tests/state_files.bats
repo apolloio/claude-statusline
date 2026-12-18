@@ -68,6 +68,37 @@ EOF
   grep -q 'my-unique-session' "$LOG_FILE"
 }
 
+@test "state: unchanged renders still append a usage row each" {
+  export CLAUDE_STATUSLINE_INSTANCE_ID=append-test
+  run_statusline "$(make_json session=stable cost=1.00 cwd=/tmp)"
+  run_statusline "$(make_json session=stable cost=1.00 cwd=/tmp)"
+  [ "$(wc -l < "$LOG_FILE" | tr -d ' ')" -eq 2 ]
+}
+
+@test "state: carry file caches the workspace hash only for the same cwd" {
+  export CLAUDE_STATUSLINE_INSTANCE_ID=hash-test
+  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.hash-test.cache"
+  run_statusline "$(make_json session=h cost=1.00 cwd=/tmp)"
+  [ "$(sed -n '4p' "$carry")" = /tmp ]
+  [ "$(sed -n '5p' "$carry")" = "$(awk 'NR==1{print $4}' "$LOG_FILE")" ]
+  run_statusline "$(make_json session=h cost=1.00 cwd=/var)"
+  [ "$(sed -n '4p' "$carry")" = /var ]
+  local h1 h2
+  h1=$(awk 'NR==1{print $4}' "$LOG_FILE"); h2=$(awk 'NR==2{print $4}' "$LOG_FILE")
+  [ "$h1" != "$h2" ]
+  [ "$(sed -n '5p' "$carry")" = "$h2" ]
+}
+
+@test "state: legacy three-line carry file keeps its carry" {
+  export CLAUDE_STATUSLINE_INSTANCE_ID=legacy-test
+  local carry="$CLAUDE_STATUSLINE_STATE_DIR/statusline-instance-carry.legacy-test.cache"
+  printf 'old-session\n2.000000\n1.000000\n' > "$carry"
+  run_statusline "$(make_json session=new-session cost=0.50 cwd=/tmp)"
+  [ "$(sed -n '1p' "$carry")" = new-session ]
+  [ "$(sed -n '3p' "$carry")" = 3.000000 ]
+  [ "$(wc -l < "$carry" | tr -d ' ')" -eq 5 ]
+}
+
 # ── Session baseline file ──────────────────────────────────────────────────────
 
 @test "state: session baseline file created on first run" {
@@ -530,4 +561,16 @@ EOF
   [ -f "$log" ]
   [ -s "$log" ]
   grep -q "canary-sess" "$log"
+}
+
+@test "stat: GNU stat first in PATH on a BSD system still reads file metadata" {
+  local gnu; gnu=$(command -v gstat || true)
+  [ -n "$gnu" ] || skip "no GNU stat (gstat) installed"
+  mkdir -p "$BATS_TEST_TMPDIR/gnubin" && ln -s "$gnu" "$BATS_TEST_TMPDIR/gnubin/stat"
+  write_enterprise_cache 10000 100000
+  PATH="$BATS_TEST_TMPDIR/gnubin:$PATH" run_statusline "$(make_json cwd=/tmp cost=1.00)"
+  [ "$status" -eq 0 ]
+  assert_line2_contains "≈10%"
+  assert_line2_not_contains "⚠️"
+  [ "$(sed -n '2p' "$CLAUDE_STATUSLINE_STATE_DIR/statusline-usage-fields.cache")" -gt 0 ]
 }

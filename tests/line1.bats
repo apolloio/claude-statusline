@@ -754,3 +754,10 @@ load test_helper
   assert_line1_contains "~/wo/sample-service-sample-u…e-flag-i18n-portuguese-fully-rolled"
   assert_line1_contains "sa/TASK-12345-stale-feature…ortuguese-fully-rolled-release-check"
 }
+
+@test "line1: branch shown in a repo with no commits yet" {
+  local repo="$BATS_TEST_TMPDIR/unborn"
+  git init -q "$repo" && git -C "$repo" symbolic-ref HEAD refs/heads/fresh-branch
+  run_statusline "$(make_json cwd="$repo")"
+  assert_line1_contains "fresh-branch"
+}
