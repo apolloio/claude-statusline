@@ -762,7 +762,7 @@ Segment order (each non-empty segment separated by two spaces `"  "`):
 After assembling items 1–8 into `$line2`, the rolling spend segment (item 9) is omitted if it would cause line 2 to wrap:
 
 - Compute `_line2_available = raw_terminal_width − 3` (raw = before the 88-column floor applied to line 1)
-- Compute `_len_without = visible_length(line2) − 3` (subtract the 3-char leading overhead)
+- Compute `_len_without = visible_length(line2) − 2` (subtract the 2-space leading overhead)
 - Compute `_len_spend = visible_length(spend_segment)`
 - If `_len_without ≤ _line2_available` AND `_len_without + _len_spend > _line2_available`, omit the spend segment silently (no ellipsis, no indicator)
 - If `CLAUDE_STATUSLINE_COST_LOADAVG=off`, item 9 is already skipped; no measurement is performed

@@ -1537,8 +1537,8 @@ if [ -z "$_fh_util" ] && [ "$_ex_enabled" = "true" ] && [ -n "$_ex_limit" ]; the
 fi
 
 # ── Line 2 assembly (§10) ──────────────────────────────────────────────────────
-# §10 item 1: leading ZWSP + two spaces
-line2="${SPACE}  "
+# §10 item 1: leading RESET + two spaces 
+line2="${RESET}  "
 
 # §10 item 2: performance badge
 if [ -n "$perf_badge" ]; then
@@ -1617,7 +1617,7 @@ fi
 if [ -n "$_spend_seg" ]; then
   _line2_available=$(( _TERM_W_RAW - 3 ))
   { IFS= read -r _len_without; IFS= read -r _len_spend; } < <(_visible_len "$line2" "$_spend_seg")
-  _len_without=$(( _len_without - 3 ))
+  _len_without=$(( _len_without - 2 ))
 
   if [ "$_len_without" -le "$_line2_available" ] && \
      [ $(( _len_without + _len_spend )) -gt "$_line2_available" ]; then
