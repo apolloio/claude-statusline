@@ -1537,7 +1537,7 @@ if [ -z "$_fh_util" ] && [ "$_ex_enabled" = "true" ] && [ -n "$_ex_limit" ]; the
 fi
 
 # ── Line 2 assembly (§10) ──────────────────────────────────────────────────────
-# §10 item 1: leading RESET + two spaces
+# §10 item 1: leading RESET + two spaces 
 line2="${RESET}  "
 
 # §10 item 2: performance badge
