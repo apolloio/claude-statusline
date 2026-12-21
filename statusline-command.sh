@@ -1538,7 +1538,7 @@ fi
 
 # ── Line 2 assembly (§10) ──────────────────────────────────────────────────────
 # §10 item 1: leading ZWSP + two spaces
-line2="${SPACE}  "
+line2="${RESET}  "
 
 # §10 item 2: performance badge
 if [ -n "$perf_badge" ]; then
